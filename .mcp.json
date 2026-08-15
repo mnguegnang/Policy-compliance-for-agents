@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "academic-research": {
+      "type": "stdio",
+      "command": "/home/nguegnang/Documents/Industrial_projects/academic-research-mcp/.venv/bin/python",
+      "args": [
+        "/home/nguegnang/Documents/Industrial_projects/academic-research-mcp/server.py"
+      ],
+      "env": {
+        "S2_API_KEY": "",
+        "OUTPUT_DIR": "/home/nguegnang/Documents/Industrial_projects/Exploring_AI_Engineering/research-outputs"
+      }
+    }
+  }
+}
