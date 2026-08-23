@@ -1,0 +1,14 @@
+# Pinned tau2-bench revision (blueprint 2.5: "Pin the tau2-bench commit SHA").
+# The repo has drifted ahead of the paper -- trust the repo, but pin it.
+repository = https://github.com/sierra-research/tau2-bench
+commit      = a2c024725189473d2d7cea3a5cfdbcc67478e41f
+describe    = v1.0.1-31-ga2c0247
+tag_base    = v1.0.1
+commits_ahead_of_tag = 31
+commit_date = 2026-08-18T10:07:54-07:00
+pinned_on   = 2026-08-23
+license     = MIT
+
+# Restore with:
+#   git clone https://github.com/sierra-research/tau2-bench.git vendor/tau2-bench
+#   git -C vendor/tau2-bench checkout a2c024725189473d2d7cea3a5cfdbcc67478e41f
