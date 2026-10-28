@@ -1,0 +1,127 @@
+# Policy Compliance Control Plane -- central configuration.
+# No parameter is hardcoded in src/. Secrets live in .env, never here.
+
+project:
+  name: policy-compliance-control-plane
+  tau2_commit: a2c024725189473d2d7cea3a5cfdbcc67478e41f
+
+# --- Routing (blueprint 4.5) -------------------------------------------------
+# Static layer -> provider policy. Deliberately NOT a learned router:
+# TRACE-ROUTER shows per-call routers mis-attribute credit because agentic
+# quality is only known at task end.
+router:
+  # Retry on 429/5xx: exponential backoff with jitter (tenacity).
+  retry:
+    max_attempts: 5
+    initial_backoff_s: 1.0
+    max_backoff_s: 60.0
+    jitter_s: 1.0
+  request_timeout_s: 120.0
+
+  # Ordered fallback chains. Exhausting a chain raises loudly -- never a
+  # silent degradation, which would confound the ablation.
+  chains:
+    # Blueprint 1.5: agent primary on Groq, Cerebras as fallback (DEC-011, option B).
+    # The old Cerebras-first order existed only because of free-tier TPM.
+    reasoning:
+      - groq/openai/gpt-oss-120b
+      - cerebras/gpt-oss-120b
+    # Scored runs (dry run, baseline, ablation): ONE deployment, no fallback. A
+    # provider switch mid-trial would change what the ablation measures.
+    agent:
+      - groq/openai/gpt-oss-120b
+    # Short, structured, high-volume guard checks -> Groq (request-rich, cacheable).
+    # Fallback is cross-provider (blueprint 1.5, revised at M0): llama-guard-4-12b
+    # was dropped (8K context < ~5K policy + dialogue; licence "other").
+    guard:
+      - groq/openai/gpt-oss-safeguard-20b
+      - cerebras/gpt-oss-120b
+    # Frozen across ALL arms or the ablation is confounded (blueprint 1.5, 2.5).
+    user_simulator:
+      - groq/openai/gpt-oss-120b
+    # Different family from the agent, to avoid self-preference bias.
+    judge:
+      - cerebras/qwen-3-32b
+
+# --- Provider free-tier limits (blueprint 1.5, verified Aug 2026) ------------
+providers:
+  groq:
+    free_rpm: 30
+    # 8,000 for openai/gpt-oss-120b: from Groq's own 429 body, 2026-10-28 (LOG-043).
+    free_tpm: 8000
+    notes: request-rich / token-poor; cached tokens exempt from rate limits; 2h TTL
+  cerebras:
+    free_rpm: 5
+    free_tpm: 30000
+    notes: token-rich / request-poor; caching counts toward TPM
+
+# --- Generation defaults (recorded into every result file, blueprint 2.5) ----
+generation:
+  temperature: 0.0
+  top_p: 1.0
+  seed: 42
+  # Pinned for agent and user sim (DEC-011). medium = Groq's default; set before
+  # the first paid trial and frozen with the user simulator afterwards.
+  reasoning_effort: medium
+
+# --- Dry run / cost estimation (blueprint STAGE 3) ---------------------------
+# telecom: the headline domain, where tokens/trial decides the S-40 shrink rule.
+# max_steps 200 = tau2 default; a lower cap truncates trials and understates cost.
+# max_retries 0: tau2 retries a whole failed trial, which would re-spend tokens.
+dry_run:
+  domain: telecom
+  task_split_name: test
+  num_tasks: 1
+  num_trials: 1
+  max_steps: 200
+  max_retries: 0
+  agent_chain: agent
+  user_chain: user_simulator
+  # Estimate targets: S-40 x k=5. Above the trigger, shrink the task set, never k.
+  full_run_tasks: 40
+  full_run_trials: 5
+  shrink_trigger_tokens_per_trial: 90000
+
+# --- Enforced budget guard (blueprint 4.6) -----------------------------------
+# Breach => halt, persist partial counters, exit non-zero. Dry-run ceilings sit
+# above the 90K tokens/trial shrink trigger so the run measures, not truncates.
+budget:
+  max_llm_calls: 80
+  max_tokens_total: 200000
+  max_spend_usd: 1.0
+
+# --- L0 baseline (blueprint M0 steps 6, 8) -----------------------------------
+# Phase "pilot" = 1 trial per task (24); phase "full" resumes to k=5 (96 more).
+# Budget per phase = remaining trials x reference x margin (reference: MEAS-001).
+# max_concurrency 1: Groq's 8K TPM is the binding limit; parallel trials mostly wait.
+baseline:
+  task_set: S-24
+  num_trials: 5
+  pilot_trials: 1
+  save_to: ccp_l0_s24_k5
+  max_concurrency: 1
+  max_steps: 200
+  agent_chain: agent
+  user_chain: user_simulator
+  reference_tokens_per_trial: 130455
+  reference_calls_per_trial: 26
+  # Groq, both sides, NO cache discount (conservative): 126,895 in x $0.15/M +
+  # 3,560 out x $0.60/M. Re-set from the first paid trial.
+  reference_cost_per_trial_usd: 0.0212
+  budget_margin: 2.0
+  pilot_review_ratio: 1.5
+
+# --- Pricing: USD per 1M tokens (ccp.pricing). The spend ceiling uses ONLY these ---
+# Read 2026-10-28; sources IP3 (Groq), IP5/IP7 (Cerebras) in
+# research-outputs/code-lecture-references.md. Re-check before each paid campaign.
+# Where a cached price is not published, it is set to the input price (conservative).
+pricing:
+  groq/openai/gpt-oss-120b: {input: 0.15, cached_input: 0.075, output: 0.60}
+  groq/openai/gpt-oss-safeguard-20b: {input: 0.075, cached_input: 0.075, output: 0.30}
+  cerebras/gpt-oss-120b: {input: 0.35, cached_input: 0.35, output: 0.75}
+  cerebras/qwen-3.8-27b: {input: 0.99, cached_input: 0.99, output: 1.49}
+
+# --- Paths -------------------------------------------------------------------
+paths:
+  results_dir: results
+  traces_dir: traces

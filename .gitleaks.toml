@@ -1,0 +1,22 @@
+# Secret scanning configuration.
+#
+# The Stop-hook gate runs `gitleaks detect --no-git`, which walks the working tree
+# directly and therefore does not consult .gitignore. Without this file it reports
+# findings inside third-party dependencies we neither wrote nor ship.
+
+title = "ccp"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Untracked build/dependency trees: not our code, never committed"
+paths = [
+  '''(^|/)\.venv/''',
+  '''(^|/)vendor/''',
+  '''(^|/)\.mypy_cache/''',
+  '''(^|/)\.ruff_cache/''',
+  '''(^|/)\.pytest_cache/''',
+  '''(^|/)__pycache__/''',
+  '''(^|/)\.env$''',
+]

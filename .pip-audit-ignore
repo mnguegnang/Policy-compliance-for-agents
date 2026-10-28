@@ -1,0 +1,33 @@
+# pip-audit accepted-risk list, read by ~/.claude/scripts/quality_gates.py.
+# One ID per line; text after # is the reason. Applies to litellm 1.82.6 ONLY.
+#
+# Decision: EXC-001 (Project_Notes.md, user-approved 2026-10-27).
+# Triage:   LOG-030 + LOG-038. Every advisory targets the LiteLLM Proxy HTTP server
+#           (litellm.proxy.proxy_server). This project uses the SDK only; the server
+#           module is never imported: tests/test_supply_chain.py enforces that.
+# VEX:      status not_affected, justification vulnerable_code_not_in_execute_path
+#           (CISA VEX Status Justifications 2022, s.3.5; OpenVEX spec v0.2.0).
+# Cannot upgrade: tau2-bench caps litellm <1.82.7 (vendor commit e40aba6), because
+#           1.82.7 and 1.82.8 shipped malware (OSV PYSEC-2026-2).
+# Review:   when tau2 lifts the cap, when litellm is upgraded, or when pip-audit reports
+#           any ID not listed here. Delete this file once litellm >= 1.96.2.
+
+GHSA-69x8-hrgq-fjj8   # litellm Proxy server; fixed in 1.83.0
+GHSA-g5ff-637f-6q2m   # litellm Proxy server; fixed in 1.95.0
+GHSA-hhww-mrg2-969h   # litellm Proxy server; fixed in 1.85.0
+PYSEC-2026-2597       # litellm Proxy server; fixed in 1.83.0
+PYSEC-2026-2598       # litellm Proxy server; fixed in 1.83.14
+PYSEC-2026-2599       # litellm Proxy server; fixed in 1.83.7
+PYSEC-2026-2600       # litellm Proxy server; fixed in 1.83.10
+PYSEC-2026-2601       # litellm Proxy server; fixed in 1.83.10
+PYSEC-2026-2602       # litellm Proxy server; fixed in 1.83.7
+PYSEC-2026-3476       # litellm Proxy server; fixed in 1.83.10
+PYSEC-2026-3477       # litellm Proxy server; fixed in 1.83.7
+PYSEC-2026-3479       # litellm Proxy server; fixed in 1.84.0
+PYSEC-2026-3861       # litellm Proxy server; fixed in 1.83.7
+PYSEC-2026-388        # litellm Proxy server; fixed in 1.84.0
+PYSEC-2026-390        # litellm Proxy server; fixed in 1.83.0
+PYSEC-2026-391        # litellm Proxy server; fixed in 1.83.7
+PYSEC-2026-4066       # litellm Proxy server; fixed in 1.88.6
+PYSEC-2026-4067       # litellm Proxy server; fixed in 1.84.0
+PYSEC-2026-4070       # litellm Proxy server; fixed in 1.83.9
