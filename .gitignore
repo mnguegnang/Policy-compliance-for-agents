@@ -1,0 +1,52 @@
+# --- Secrets ---
+.env
+.env.local
+*.key
+
+# --- Blueprint 2.4: never commit run artefacts or traces ---
+results/
+traces/
+evidence/
+*.jsonl.gz
+id_mapping*.json
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# --- Tooling caches ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.hypothesis/
+
+# --- Vendored harness (pinned by SHA in VENDOR_PIN.txt, not committed) ---
+vendor/
+
+# --- LaTeX build artefacts ---
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+PDF_and_LaTeX_files/
+
+# --- Editor / OS ---
+.DS_Store
+.idea/
+*.swp
+
+# Learning guide — personal study notes, not part of the deliverable
+learning-guide/
+
+research-outputs/
+.claude/agent-memory/
