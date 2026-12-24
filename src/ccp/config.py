@@ -148,6 +148,36 @@ class PathsConfig(BaseModel):
     traces_dir: str = "traces"
 
 
+class AnalysisConfig(BaseModel):
+    """Statistical treatment of results (blueprint v2 5.2)."""
+
+    bootstrap_resamples: int = Field(default=10_000, ge=100)
+    ci_level: float = Field(default=0.95, gt=0, lt=1)
+    seed: int = 42
+
+
+class TrackingConfig(BaseModel):
+    """MLflow run tracking and tracing (MLflow blueprint 4.1).
+
+    MLflow is an observer: when disabled or unreachable, runs proceed and say so
+    in their report. A config without a ``tracking:`` block loads as disabled.
+    """
+
+    enabled: bool = False
+    tracking_uri: str = "http://127.0.0.1:5000"
+    experiments: dict[str, str] = Field(
+        default_factory=lambda: {
+            "dry_run": "ccp-dry-runs",
+            "baseline": "ccp-telecom",
+            "calibration": "ccp-airline-calibration",
+            "judge": "ccp-judge-validation",
+        }
+    )
+    connect_timeout_s: float = Field(default=2.0, gt=0)
+    # Async export drops traces when its queue is full (blueprint R9).
+    async_trace_logging: bool = False
+
+
 class ProviderLimits(BaseModel):
     free_rpm: int
     free_tpm: int
@@ -166,6 +196,8 @@ class Config(BaseModel):
     baseline: BaselineConfig = Field(default_factory=BaselineConfig)
     pricing: dict[str, ModelPrice] = Field(default_factory=dict)
     paths: PathsConfig = Field(default_factory=PathsConfig)
+    tracking: TrackingConfig = Field(default_factory=TrackingConfig)
+    analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)
 
     @classmethod
     def load(cls, path: Path | str | None = None) -> "Config":

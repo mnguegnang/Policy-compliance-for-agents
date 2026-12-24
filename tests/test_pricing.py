@@ -13,6 +13,7 @@ from ccp.pricing import (
     ModelPrice,
     PricingError,
     cached_tokens,
+    cost_breakdown,
     cost_usd,
     require_prices,
 )
@@ -44,6 +45,14 @@ class TestCost:
     def test_cached_count_is_clamped_to_prompt(self) -> None:
         u = usage(100, 0, {"cached_tokens": 500})
         assert cost_usd(GROQ, u) == pytest.approx(100 * 0.075 / 1e6)
+
+    def test_breakdown_splits_input_and_output_and_totals_to_cost_usd(self) -> None:
+        u = usage(10_000, 100, {"cached_tokens": 8_000})
+        b = cost_breakdown(GROQ, u)
+        assert b["input_cost"] == pytest.approx((2_000 * 0.15 + 8_000 * 0.075) / 1e6)
+        assert b["output_cost"] == pytest.approx(100 * 0.60 / 1e6)
+        assert b["total_cost"] == b["input_cost"] + b["output_cost"]
+        assert cost_usd(GROQ, u) == b["total_cost"]
 
     def test_missing_usage_costs_zero(self) -> None:
         assert cost_usd(GROQ, None) == 0.0

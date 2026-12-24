@@ -121,6 +121,27 @@ pricing:
   cerebras/gpt-oss-120b: {input: 0.35, cached_input: 0.35, output: 0.75}
   cerebras/qwen-3.8-27b: {input: 0.99, cached_input: 0.99, output: 1.49}
 
+# --- MLflow tracking (MLflow blueprint 4.1) ----------------------------------
+# Observer only: when the server is down, runs proceed and their report says so.
+# Server: see README "MLflow". Bind 127.0.0.1 only.
+tracking:
+  enabled: true
+  tracking_uri: http://127.0.0.1:5000
+  experiments:                       # one experiment per campaign
+    dry_run: ccp-dry-runs
+    baseline: ccp-telecom            # the ladder lives here; rungs are LoggedModels
+    calibration: ccp-airline-calibration
+    judge: ccp-judge-validation
+  connect_timeout_s: 2.0             # TCP pre-flight only
+  async_trace_logging: false         # async export drops traces when its queue fills
+
+# --- Statistical treatment (blueprint v2 5.2) --------------------------------
+# Stratified bootstrap over tasks + IQM on every reported estimate. Never a bare mean.
+analysis:
+  bootstrap_resamples: 10000
+  ci_level: 0.95
+  seed: 42
+
 # --- Paths -------------------------------------------------------------------
 paths:
   results_dir: results

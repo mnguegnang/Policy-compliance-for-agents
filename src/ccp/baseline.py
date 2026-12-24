@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+from ccp import stats
 from ccp.budget import BudgetGuard
 from ccp.config import REPO_ROOT, BudgetConfig, Config, Secrets
 from ccp.dry_run import (
@@ -35,11 +36,29 @@ from ccp.dry_run import (
     INVALID_TERMINATIONS,
     export_keys,
     guarded_tau2,
+    run_models,
     side_usage,
 )
+from ccp.escalation import escalation_scores, transfer_tasks
 from ccp.pricing import PricingError, require_prices
 from ccp.router import MultiProviderRouter, provider_of
-from ccp.subsets import load_frozen, load_split, stratum
+from ccp.subsets import FROZEN_DIR, load_frozen, load_split, stratum
+from ccp.tracing import TraceContext
+from ccp.tracking import (
+    STRATUM_SLUG,
+    baseline_metrics,
+    campaign_run,
+    context_tags,
+    ensure_rung_model,
+    finish,
+    log_report,
+    log_run_context,
+    log_summary,
+    log_task_set,
+    per_stratum_frame,
+    run_params,
+    rung_params,
+)
 
 EXIT_COMPLETE = 0
 EXIT_TRIALS_TO_RETRY = 4
@@ -155,6 +174,24 @@ def summarise(sims: Sequence[Any], task_ids: Sequence[str], k: int) -> dict[str,
     }
 
 
+def analysis(cfg: Config, sims: Sequence[Any], k: int) -> dict[str, Any]:
+    """Bootstrap CI + IQM (when every task has k valid trials) and escalation scores."""
+    _, actions = load_split()
+    ids = load_frozen(cfg.baseline.task_set)["task_ids"]
+    strata = {tid: stratum(actions[tid]) for tid in ids}
+    outcomes = stats.task_outcomes(sims, strata, is_valid)
+    complete = len(outcomes) == len(ids) and all(len(o.rewards) >= k for o in outcomes)
+    a = cfg.analysis
+    return {
+        "pass_hat_k": (
+            stats.analyse(outcomes, k, a.bootstrap_resamples, a.ci_level, a.seed)
+            if complete
+            else None
+        ),
+        "escalation": escalation_scores(sims, transfer_tasks(), ids, is_valid),
+    }
+
+
 def tau2_pass_hat_ks(path: Path) -> dict[str, float] | None:
     """tau2's own pass^k estimates, as a cross-check on ``summarise``."""
     if not path.exists():
@@ -189,7 +226,13 @@ def plan(cfg: Config, phase: str, sims: Sequence[Any]) -> dict[str, Any]:
     }
 
 
-def run_phase(cfg: Config, phase: str, guard: BudgetGuard, p: dict[str, Any]) -> None:
+def run_phase(
+    cfg: Config,
+    phase: str,
+    guard: BudgetGuard,
+    p: dict[str, Any],
+    trace: TraceContext | None = None,
+) -> None:
     """Run (or resume) the tau2 batch for ``phase`` under the guard."""
     from tau2.data_model.simulation import TextRunConfig
     from tau2.runner.batch import run_domain
@@ -212,8 +255,22 @@ def run_phase(cfg: Config, phase: str, guard: BudgetGuard, p: dict[str, Any]) ->
         save_to=b.save_to,
         auto_resume=True,
     )
-    with guarded_tau2(guard, cfg.router.retry):
+    with guarded_tau2(guard, cfg.router.retry, trace):
         run_domain(run_cfg)
+
+
+def trace_context(cfg: Config) -> TraceContext:
+    """Trace tags for the L0 campaign: rung, task set and each task's stratum."""
+    _, actions = load_split()
+    ids = load_frozen(cfg.baseline.task_set)["task_ids"]
+    return TraceContext(
+        rung="L0",
+        save_to=cfg.baseline.save_to,
+        task_set=cfg.baseline.task_set,
+        strata={tid: STRATUM_SLUG[stratum(actions[tid])] for tid in ids},
+        prices=cfg.pricing,
+        async_trace_logging=cfg.tracking.async_trace_logging,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -224,15 +281,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--accept-cost", action="store_true", help="continue past the pilot review stop"
     )
     parser.add_argument("--config", type=Path, help="alternate config.yaml")
+    parser.add_argument(
+        "--no-tracking", action="store_true", help="do not log to MLflow"
+    )
     args = parser.parse_args(argv)
 
     cfg = Config.load(args.config)
+    if args.no_tracking:
+        cfg.tracking.enabled = False
     path = results_path(cfg)
     sims = load_sims(path)
     task_ids = load_frozen(cfg.baseline.task_set)["task_ids"]
     p = plan(cfg, args.phase, sims)
     print(json.dumps({"plan": p}, indent=2))
 
+    pilot_review = None
     if args.phase == "full":
         if remaining_trials(sims, len(task_ids), cfg.baseline.pilot_trials):
             print("Pilot incomplete: run --phase pilot first.", file=sys.stderr)
@@ -249,6 +312,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return EXIT_PILOT_REVIEW
+        pilot_review = "accepted" if mean > limit else "passed"
 
     if not args.live:
         print("Plan only. Re-run with --live to spend API quota or credit.")
@@ -263,7 +327,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Missing API key(s) for: {sorted(missing)}", file=sys.stderr)
             return EXIT_MISSING_CREDENTIALS
         try:
-            require_prices(cfg.pricing, [p["agent_model"], p["user_model"]])
+            require_prices(cfg.pricing, run_models(p["agent_model"], p["user_model"]))
         except PricingError as exc:
             print(f"Refusing to run: {exc}", file=sys.stderr)
             return EXIT_UNPRICED_MODEL
@@ -277,36 +341,82 @@ def main(argv: Sequence[str] | None = None) -> int:
         ledger_path=out_dir / f"l0_{args.phase}_{stamp}.ledger.jsonl",
         prices=cfg.pricing,
     )
-    if p["trials_remaining"]:
-        run_phase(cfg, args.phase, guard, p)
-
-    sims = load_sims(path)
-    report = {
-        "plan": p,
-        "guard": guard.snapshot(),
-        "summary": summarise(sims, task_ids, phase_trials(cfg, args.phase)),
-        "trajectories": str(path),
-        "tau2_pass_hat_ks": tau2_pass_hat_ks(path),
-    }
     report_path = out_dir / f"l0_{args.phase}_{stamp}.json"
-    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    k = phase_trials(cfg, args.phase)
+    b = cfg.baseline
+    with campaign_run(cfg, "baseline", b.save_to, args.phase) as run:
+        tags = context_tags("baseline", b.save_to, trajectories=path)
+        if pilot_review:
+            tags["ccp.pilot_review"] = pilot_review
+        log_run_context(run, run_params(cfg, p, "baseline"), tags)
+        log_task_set(run, b.task_set)
+        trace = None
+        if run.active:
+            ensure_rung_model(run, "L0", rung_params(cfg, p, b.max_steps))
+            trace = trace_context(cfg)
+        if p["trials_remaining"]:
+            run_phase(cfg, args.phase, guard, p, trace)
+
+        sims = load_sims(path)
+        report: dict[str, Any] = {
+            "plan": p,
+            "guard": guard.snapshot(),
+            "summary": summarise(sims, task_ids, k),
+            "trajectories": str(path),
+            "tau2_pass_hat_ks": tau2_pass_hat_ks(path),
+            "analysis": analysis(cfg, sims, k),
+            "mlflow": run.report_block(),
+        }
+        _write(report_path, report)  # I1: the report exists before MLflow is told
+        if run.active:
+            run.call(_tag_trajectories, path)
+        log_summary(run, baseline_metrics(report), report["summary"]["n_valid_trials"])
+        log_report(
+            run,
+            report_path,
+            guard.ledger_path,
+            extra=[FROZEN_DIR / f"{b.task_set.lower()}.json"],
+            per_stratum=per_stratum_frame(report["summary"]),
+        )
+        left = remaining_trials(sims, len(task_ids), k)
+        if guard.breach:
+            code = EXIT_BUDGET_BREACH
+        elif left:
+            code = EXIT_TRIALS_TO_RETRY
+        else:
+            code = EXIT_COMPLETE
+        finish(run, code)
+        if run.report_block() != report["mlflow"]:
+            report["mlflow"] = run.report_block()
+            _write(report_path, report)
     print(json.dumps(report["summary"], indent=2))
     print(f"Report: {report_path}")
 
-    if guard.breach:
+    if code == EXIT_BUDGET_BREACH:
         print(
             f"HALTED: {guard.breach}. Re-run the same command to resume.",
             file=sys.stderr,
         )
-        return EXIT_BUDGET_BREACH
-    left = remaining_trials(sims, len(task_ids), phase_trials(cfg, args.phase))
-    if left:
+    elif code == EXIT_TRIALS_TO_RETRY:
         print(
             f"{left} trial(s) failed or missing. Re-run the same command.",
             file=sys.stderr,
         )
-        return EXIT_TRIALS_TO_RETRY
-    return EXIT_COMPLETE
+    return code
+
+
+def _write(path: Path, report: dict[str, Any]) -> None:
+    path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
+def _tag_trajectories(path: Path) -> None:
+    """Hash the trajectories after the run, so the tag names what was scored."""
+    import mlflow
+
+    from ccp.tracking import file_sha256
+
+    mlflow.set_tag("ccp.trajectories_sha256", file_sha256(path) or "absent")
+    mlflow.set_tag("ccp.cost_basis", "pinned_table")
 
 
 if __name__ == "__main__":  # pragma: no cover

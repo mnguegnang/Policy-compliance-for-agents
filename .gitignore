@@ -38,15 +38,16 @@ vendor/
 *.out
 *.toc
 *.synctex.gz
-PDF_and_LaTeX_files/
 
 # --- Editor / OS ---
 .DS_Store
 .idea/
 *.swp
 
-# Learning guide — personal study notes, not part of the deliverable
-learning-guide/
 
 research-outputs/
 .claude/agent-memory/
+
+# MLflow local server store and artifacts (MLflow blueprint 4.2); never committed
+.mlflow/
+mlruns/

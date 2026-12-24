@@ -97,6 +97,23 @@ def bad_request(model: str = CEREBRAS) -> litellm.BadRequestError:
     )
 
 
+@pytest.fixture(autouse=True)
+def _tracking_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test may reach a real MLflow server (I6).
+
+    ``Config.load`` returns tracking disabled; tracking tests patch it again with
+    a config pointing at a per-test SQLite store.
+    """
+    original = Config.load.__func__  # type: ignore[attr-defined]
+
+    def load(cls: type[Config], path: Any = None) -> Config:
+        cfg = original(cls, path)
+        cfg.tracking.enabled = False
+        return cfg
+
+    monkeypatch.setattr(Config, "load", classmethod(load))
+
+
 @pytest.fixture
 def messages() -> list[dict[str, Any]]:
     return [{"role": "user", "content": "hello"}]

@@ -16,6 +16,9 @@ ENTRY_POINTS = (
     "ccp.dry_run",
     "tau2.utils.llm_utils",
     "tau2.runner.batch",
+    "ccp.tracking",
+    "ccp.tracing",
+    "mlflow.genai",
 )
 
 

@@ -149,7 +149,9 @@ class TestMain:
         calls: list[str] = []
         state = {"sims": []}  # empty before the run, ``after`` once it has run
 
-        def fake_run(cfg: Config, phase: str, guard: BudgetGuard, p: Any) -> None:
+        def fake_run(
+            cfg: Config, phase: str, guard: BudgetGuard, p: Any, *_: Any
+        ) -> None:
             assert guard.prices == cfg.pricing and guard.prices  # LOG-048
             calls.append(phase)
             state["sims"] = after

@@ -42,16 +42,29 @@ def cached_tokens(usage: Any) -> int:
     return int(value or 0)
 
 
-def cost_usd(price: ModelPrice, usage: Any) -> float:
-    """Cost of one call. Cached tokens are a subset of ``prompt_tokens``."""
+def cost_breakdown(price: ModelPrice, usage: Any) -> dict[str, float]:
+    """Input, output and total cost of one call, in MLflow's ``mlflow.llm.cost`` keys.
+
+    Cached tokens are a subset of ``prompt_tokens``. The guard and the trace span
+    both price through here, so they cannot disagree.
+    """
     prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
     completion = int(getattr(usage, "completion_tokens", 0) or 0)
     cached = min(cached_tokens(usage), prompt)
-    return (
-        (prompt - cached) * price.input
-        + cached * price.cached_input
-        + completion * price.output
-    ) / PER_MILLION
+    input_cost = ((prompt - cached) * price.input + cached * price.cached_input) / (
+        PER_MILLION
+    )
+    output_cost = completion * price.output / PER_MILLION
+    return {
+        "input_cost": input_cost,
+        "output_cost": output_cost,
+        "total_cost": input_cost + output_cost,
+    }
+
+
+def cost_usd(price: ModelPrice, usage: Any) -> float:
+    """Cost of one call (the total of :func:`cost_breakdown`)."""
+    return cost_breakdown(price, usage)["total_cost"]
 
 
 def require_prices(table: Mapping[str, ModelPrice], models: list[str]) -> None:

@@ -57,6 +57,48 @@ uv run python -m ccp.verify_models --live   # 1-token call per model (needs API 
 τ²-bench pins **`litellm>=1.80.15,<1.82.7`**. The router works inside that range.
 Do not upgrade litellm to escape a routing bug — fix the router.
 
+## MLflow (run tracking and traces)
+
+MLflow 3.18.0 records every live `dry_run` / `baseline` invocation as a run, and every tau2
+trial as one trace (`tau2.trial` → `agent.generate` / `user_simulator.generate` →
+`llm.completion`). It is an observer only: the JSON report in `results/` is always written
+first, and if the server is down the run proceeds and its report says
+`"mlflow": {"status": "unavailable", ...}`.
+
+Start the local server in a separate terminal before a live run:
+
+```bash
+mkdir -p .mlflow
+uv run mlflow server --host 127.0.0.1 --port 5000 \
+  --backend-store-uri sqlite:///.mlflow/mlflow.db \
+  --default-artifact-root ./.mlflow/artifacts
+```
+
+- Binds `127.0.0.1` only. Do not use `0.0.0.0` or `--allowed-hosts "*"`.
+- `.mlflow/` is gitignored; run artefacts are never committed.
+- UI: http://127.0.0.1:5000. Experiments: `ccp-dry-runs`, `ccp-telecom` (the ladder; rungs are
+  LoggedModels named `ccp-L0`, ...).
+- Configuration: `tracking:` in `configs/config.yaml`. `--no-tracking` disables it for one run.
+
+| Command | What it does |
+|---|---|
+| `uv run python -m ccp.tracking backfill` | Logs existing `results/dry_run_*.json` / `l0_*.json` reports as runs (no traces). Idempotent. Reports older than the pinned price table carry `t2.cost_usd_litellm_unreliable`, never `t2.guard_cost_usd`. |
+| `uv run python -m ccp.tracking export-labels --run <parent run id>` | M1a: writes `results/m1a_labels_<stamp>.jsonl` from **human** assessments on the campaign's traces and prints the `failure_mode` × stratum frequency table. |
+
+**M1a labelling (blueprint STAGE 3.5).** In the UI, open the `ccp-telecom` experiment's Traces
+tab and search with
+
+```
+tags.`ccp.reward` = '0.0' AND tags.`ccp.valid` = 'true'
+```
+
+For each failed trace add 2 feedback assessments ("Add Assessment" → "Feedback"):
+`l0_failure` (boolean, critique in the rationale) and `failure_mode` (string, your open code).
+The names are fixed: the export and later stages join on them.
+
+Metric names carry their evidence tier: `t1.` functional correctness, `t2.` deterministic,
+`t4.` judged, `n.` sample sizes.
+
 ## Quality gates
 
 ```bash

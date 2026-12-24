@@ -16,7 +16,7 @@ import argparse
 import json
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +28,19 @@ from ccp.compat import with_standard_tool_calls
 from ccp.config import REPO_ROOT, Config, RetryConfig, Secrets
 from ccp.pricing import PricingError, require_prices
 from ccp.router import MultiProviderRouter
+from ccp.tracing import TraceContext
+from ccp.tracking import (
+    campaign_run,
+    context_tags,
+    dry_run_metrics,
+    ensure_rung_model,
+    finish,
+    log_report,
+    log_run_context,
+    log_summary,
+    run_params,
+    rung_params,
+)
 
 #: Exit code for a run halted by the budget guard (distinct from a crash).
 EXIT_BUDGET_BREACH = 2
@@ -72,6 +85,33 @@ def plan(cfg: Config) -> dict[str, Any]:
     }
 
 
+def run_models(
+    agent_model: str, user_model: str, evaluation_type: str = "all"
+) -> list[str]:
+    """Every model a run can call, for the price check (exit 7).
+
+    tau2's NL-assertion evaluator is called only when the evaluation type
+    includes NL assertions; the default (``all``) never calls it.
+    """
+    models = [agent_model, user_model]
+    if "nl_assertions" in evaluation_type:
+        from tau2.config import DEFAULT_LLM_NL_ASSERTIONS
+
+        models.append(DEFAULT_LLM_NL_ASSERTIONS)
+    return models
+
+
+def strata_slugs(domain: str) -> dict[str, str]:
+    """task_id -> stratum slug for telecom (trace tag ``ccp.stratum``)."""
+    if domain != "telecom":
+        return {}
+    from ccp.subsets import load_split, stratum
+    from ccp.tracking import STRATUM_SLUG
+
+    _, actions = load_split()
+    return {tid: STRATUM_SLUG[stratum(n)] for tid, n in actions.items()}
+
+
 def missing_providers(cfg: Config, secrets: Secrets) -> set[str]:
     """Providers the dry run needs but has no key for."""
     p = plan(cfg)
@@ -93,21 +133,29 @@ def export_keys(secrets: Secrets) -> None:
 
 @contextmanager
 def guarded_tau2(
-    guard: BudgetGuard, retry: RetryConfig | None = None
+    guard: BudgetGuard,
+    retry: RetryConfig | None = None,
+    trace: TraceContext | None = None,
 ) -> Iterator[None]:
     """Install ``guard`` on ``tau2.utils.llm_utils.completion`` for the block.
 
     Calls are also adapted to the standard tool-call format (``ccp.compat``)
     and, if ``retry`` is given, retried on transient faults (``ccp.backoff``).
     Order: the guard admits one logical call; retries of it are free 429s.
+    If ``trace`` is given, each trial becomes one MLflow trace (``ccp.tracing``);
+    the LLM span is outermost, so a refused call is still recorded.
 
     Every text-path tau2 LLM call (agent, user simulator, NL-assertion
     evaluator) goes through ``llm_utils.generate``, which calls this name.
     """
     from tau2.utils import llm_utils
 
+    from ccp import tracing
+
     original = llm_utils.completion
     inner = with_standard_tool_calls(original)
+    if trace is not None:
+        inner = tracing.count_attempts(inner)
     if retry is not None:
         inner = with_transient_retry(
             inner,
@@ -117,9 +165,13 @@ def guarded_tau2(
                 f"({type(exc).__name__}); re-run later to resume"
             ),
         )
-    llm_utils.completion = guard.wrap(inner)
+    outer = guard.wrap(inner)
+    if trace is not None:
+        outer = tracing.traced_completion(outer, trace, guard)
+    llm_utils.completion = outer
     try:
-        yield
+        with tracing.installed(trace) if trace is not None else nullcontext():
+            yield
     finally:
         llm_utils.completion = original
 
@@ -162,7 +214,12 @@ def estimate(
     }
 
 
-def run_live(cfg: Config, guard: BudgetGuard) -> list[Any]:
+def run_live(
+    cfg: Config,
+    guard: BudgetGuard,
+    save_to: str,
+    trace: TraceContext | None = None,
+) -> list[Any]:
     """Execute the tau2 dry run under the guard. Returns tau2 simulations."""
     from tau2.data_model.simulation import TextRunConfig
     from tau2.runner.batch import run_domain
@@ -170,7 +227,6 @@ def run_live(cfg: Config, guard: BudgetGuard) -> list[Any]:
     p = plan(cfg)
     dr = cfg.dry_run
     gen = cfg.generation.tau2_llm_args()
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_cfg = TextRunConfig(
         domain=dr.domain,
         task_split_name=dr.task_split_name,
@@ -184,9 +240,9 @@ def run_live(cfg: Config, guard: BudgetGuard) -> list[Any]:
         llm_args_agent=dict(gen),
         llm_user=p["user_model"],
         llm_args_user=dict(gen),
-        save_to=f"ccp_dry_run_{dr.domain}_{stamp}",
+        save_to=save_to,
     )
-    with guarded_tau2(guard, cfg.router.retry):
+    with guarded_tau2(guard, cfg.router.retry, trace):
         results = run_domain(run_cfg)
     return list(results.simulations)
 
@@ -238,9 +294,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--live", action="store_true", help="make the real API call")
     parser.add_argument("--domain", help="override dry_run.domain (e.g. mock)")
     parser.add_argument("--config", type=Path, help="alternate config.yaml")
+    parser.add_argument(
+        "--no-tracking", action="store_true", help="do not log to MLflow"
+    )
     args = parser.parse_args(argv)
 
     cfg = Config.load(args.config)
+    if args.no_tracking:
+        cfg.tracking.enabled = False
     if args.domain:
         cfg.dry_run.domain = args.domain
         if args.domain != "telecom":
@@ -257,7 +318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_MISSING_CREDENTIALS
     p = plan(cfg)
     try:
-        require_prices(cfg.pricing, [p["agent_model"], p["user_model"]])
+        require_prices(cfg.pricing, run_models(p["agent_model"], p["user_model"]))
     except PricingError as exc:
         print(f"Refusing to run: {exc}", file=sys.stderr)
         return EXIT_UNPRICED_MODEL
@@ -271,21 +332,66 @@ def main(argv: Sequence[str] | None = None) -> int:
         ledger_path=out_dir / f"dry_run_{stamp}.ledger.jsonl",
         prices=cfg.pricing,
     )
-    simulations = run_live(cfg, guard)
-    report = summarise(simulations, guard, cfg)
+    save_to = f"ccp_dry_run_{cfg.dry_run.domain}_{stamp}"
     report_path = out_dir / f"dry_run_{stamp}.json"
-    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    with campaign_run(cfg, "dry_run", save_to, "dry_run") as run:
+        log_run_context(
+            run, run_params(cfg, p, "dry_run"), context_tags("dry_run", save_to)
+        )
+        trace = None
+        if run.active:
+            ensure_rung_model(run, "L0", rung_params(cfg, p, cfg.dry_run.max_steps))
+            trace = TraceContext(
+                rung="L0",
+                save_to=save_to,
+                strata=strata_slugs(cfg.dry_run.domain),
+                prices=cfg.pricing,
+                async_trace_logging=cfg.tracking.async_trace_logging,
+            )
+        simulations = run_live(cfg, guard, save_to, trace)
+        report = summarise(simulations, guard, cfg)
+        report["mlflow"] = run.report_block()
+        _write(report_path, report)  # I1: the report exists before MLflow is told
+        run.call(_tag_measurement, report)
+        log_summary(run, dry_run_metrics(report), step=len(simulations))
+        log_report(run, report_path, guard.ledger_path)
+        code = _exit_code(guard, report)
+        finish(run, code)
+        if run.report_block() != report["mlflow"]:
+            report["mlflow"] = run.report_block()
+            _write(report_path, report)
     print(json.dumps(report["estimate"], indent=2))
     print(f"Report: {report_path}")
-    if guard.breach:
+    if code == EXIT_BUDGET_BREACH:
         print(f"HALTED by budget guard: {guard.breach}", file=sys.stderr)
-        return EXIT_BUDGET_BREACH
-    if not report["valid_measurement"]:
+    elif code == EXIT_INVALID_MEASUREMENT:
         print(
             f"NOT A MEASUREMENT: harness failure in {report['invalid_trials']}. "
             "See the tau2 results.json for the error.",
             file=sys.stderr,
         )
+    return code
+
+
+def _write(path: Path, report: dict[str, Any]) -> None:
+    path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
+def _tag_measurement(report: dict[str, Any]) -> None:
+    import mlflow
+
+    mlflow.set_tags(
+        {
+            "ccp.valid_measurement": str(report["valid_measurement"]).lower(),
+            "ccp.cost_basis": "pinned_table",
+        }
+    )
+
+
+def _exit_code(guard: BudgetGuard, report: dict[str, Any]) -> int:
+    if guard.breach:
+        return EXIT_BUDGET_BREACH
+    if not report["valid_measurement"]:
         return EXIT_INVALID_MEASUREMENT
     return 0
 

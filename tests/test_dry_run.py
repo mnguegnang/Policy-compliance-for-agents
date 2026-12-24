@@ -139,7 +139,7 @@ class TestMain:
             ),
         )
 
-        def fake_run(cfg: Config, guard: BudgetGuard) -> list[Any]:
+        def fake_run(cfg: Config, guard: BudgetGuard, *_: Any) -> list[Any]:
             assert guard.prices == cfg.pricing and guard.prices  # LOG-048
             guard.record(SimpleNamespace(usage=None), "m")
             guard.breach = "max_tokens_total reached"
@@ -261,7 +261,7 @@ class TestValidity:
             ),
         )
         monkeypatch.setattr(
-            dr, "run_live", lambda c, g: [self._sim("infrastructure_error", 0)]
+            dr, "run_live", lambda c, g, *_: [self._sim("infrastructure_error", 0)]
         )
         assert dr.main(["--live"]) == dr.EXIT_INVALID_MEASUREMENT
 
@@ -353,7 +353,7 @@ class TestRunLive:
         monkeypatch.setattr(batch, "run_domain", fake_run_domain)
         monkeypatch.setattr(backoff_mod.time, "sleep", lambda s: None)
         guard = BudgetGuard(limits=BudgetConfig())
-        assert dr.run_live(cfg, guard) == []
+        assert dr.run_live(cfg, guard, "ccp_test_run") == []
         assert attempts["n"] == 2 and guard.calls == 1
         assert seen["cfg"].max_retries == cfg.dry_run.max_retries
         assert seen["cfg"].llm_agent == cfg.router.chains[cfg.dry_run.agent_chain][0]
