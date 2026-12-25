@@ -19,7 +19,7 @@ import ccp.tracking as tr
 from ccp.config import Config, TrackingConfig
 from ccp.subsets import load_frozen
 
-IDS: list[str] = load_frozen("S-24")["task_ids"]
+IDS: list[str] = load_frozen("T-DEV")["task_ids"]
 
 
 @pytest.fixture(scope="session")
@@ -162,6 +162,35 @@ class TestMetricNames:
             assert "t2.tokens_per_trial" not in m
             assert not any(k.startswith("t2.sides.") for k in m)
             assert m["t2.guard_cost_usd"] == 0.1  # spend is a fact, not an estimate
+
+    def test_interval_ends_are_not_swapped(self) -> None:
+        report = full_report()
+        report["analysis"] = {
+            "pass_hat_k": {"k": 5, "ci": [0.2, 0.7], "iqm_success_rate": 0.5},
+            "mean_success": {"all": {"mean": 0.4, "ci": [0.3, 0.6]}},
+        }
+        report["violations"] = {
+            "violation_rate": 0.25,
+            "over_tasks": {"ci": [0.1, 0.45]},
+            "n_trials_with_a_write": 3,
+        }
+        m = tr.baseline_metrics(report)
+        for name, ends in {
+            "t1.pass_hat_5": (0.2, 0.7),
+            "t1.mean_success": (0.3, 0.6),
+            "t2.violation_rate": (0.1, 0.45),
+        }.items():
+            assert (m[f"{name}.ci_low"], m[f"{name}.ci_high"]) == ends
+        assert m["t2.violation_rate"] == 0.25
+
+    @pytest.mark.parametrize(
+        "status,flag", [("", "false"), (" M x", "true"), (None, "unknown")]
+    )
+    def test_dirty_flag_means_uncommitted_changes(
+        self, monkeypatch: pytest.MonkeyPatch, status: str | None, flag: str
+    ) -> None:
+        monkeypatch.setattr(tr, "_git", lambda *a: status)
+        assert tr.context_tags("baseline", "x")["ccp.git_dirty"] == flag
 
 
 class TestRunLifecycle:
@@ -312,25 +341,31 @@ class TestBaselineMain:
         block = self._report(tmp_path)["mlflow"]
         assert block["status"] == "logged"
         child = mlflow.get_run(block["run_id"])
-        assert child.data.params["task_set"] == "S-24"
+        assert child.data.params["task_set"] == "T-DEV"
         assert child.data.params["k"] == "1"
         assert child.data.metrics["t1.pass_hat_1"] == 1.0
-        assert child.data.metrics["n.valid_trials"] == 24
+        assert child.data.metrics["n.valid_trials"] == 34
         assert child.data.tags["ccp.cost_basis"] == "pinned_table"
-        assert child.data.metrics["t1.pass_hat_1.ci_low"] == 1.0  # all 24 solved
+        assert child.data.metrics["t1.pass_hat_1.ci_low"] == pytest.approx(
+            0.05 ** (1 / 34)  # all 34 solved: a one-sided bound, not [1, 1]
+        )
+        assert child.data.metrics["t1.pass_hat_1.ci_high"] == 1.0
+        assert child.data.metrics["t1.mean_success"] == 1.0
+        assert child.data.metrics["t2.needless_transfer_rate"] == 0.0
+        assert "top_p" not in child.data.params  # never sent, so never recorded
         assert child.data.metrics["t1.iqm_success_rate"] == 1.0
         assert child.data.metrics["t2.escalation_recall"] == 0.0  # no transfer called
         assert "t2.escalation_precision" not in child.data.metrics  # undefined
-        assert child.data.metrics["n.escalation_gold_tasks"] == 6
-        assert child.inputs.dataset_inputs[0].dataset.name == "S-24"
+        assert child.data.metrics["n.escalation_gold_tasks"] == 4
+        assert child.inputs.dataset_inputs[0].dataset.name == "T-DEV"
         arts = {a.path for a in mlflow.MlflowClient().list_artifacts(child.info.run_id)}
-        assert {"config.yaml", "VENDOR_PIN.txt", "s-24.json"} <= arts
+        assert {"config.yaml", "VENDOR_PIN.txt", "t-dev.json"} <= arts
         parent = mlflow.MlflowClient().get_metric_history(
             block["parent_run_id"], "n.valid_trials"
         )
-        assert [m.step for m in parent] == [24]
+        assert [m.step for m in parent] == [34]
         trace = seen["trace"]
-        assert trace.rung == "L0" and trace.save_to == "ccp_l0_s24_k5"
+        assert trace.rung == "L0" and trace.save_to == "ccp_l0_tdev_k3"
         assert set(trace.strata) == set(IDS)
 
     def test_plan_only_creates_no_run(self, tcfg: Config, capsys: Any) -> None:
@@ -353,7 +388,7 @@ class TestFrontierRun:
     ) -> None:
         import mlflow
 
-        from ccp.frontier import write_frontier
+        from ccp.frontier import load_rung_runs, write_frontier
 
         for phase, cost in (("pilot", 0.5), ("full", 1.5)):
             with tr.campaign_run(tcfg, "baseline", "ccp_fr", phase) as h:
@@ -366,6 +401,10 @@ class TestFrontierRun:
         rows = json.loads(out.read_text())["rows"]
         assert [r["rung"] for r in rows] == ["L0"]
         assert rows[0]["usd_per_trial"]["value"] == 2.0 / 10
+        assert rows[0]["violation_rate_judged"]["label"] == "Uncertain"
+        tr._set_tag(h.parent_run_id, "ccp.judge_validated", "true")
+        (run,) = load_rung_runs(tcfg)
+        assert run.judge_validated is True
         frontier_runs = [
             r
             for r in runs_in(tcfg, "baseline")

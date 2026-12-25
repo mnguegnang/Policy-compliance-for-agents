@@ -4,7 +4,8 @@ A four-layer policy-compliance control plane built over
 [τ²-bench](https://github.com/sierra-research/tau2-bench) (Sierra Research, MIT), measuring
 **what each safety layer costs in helpfulness**.
 
-> Status: **M0 — environment, router, cost truth.** See the Implementation Blueprint for M1–M4.
+> Status: **M0a — integrity fixes and violation checker.** No L0 result exists yet. See the
+> Implementation Blueprint (v3) for the milestones.
 
 ## Architecture
 
@@ -16,7 +17,7 @@ RUNTIME     K6 model routing (Groq + Cerebras via LiteLLM) · OTel tracing
 ```
 
 Headline artefact: a Pareto frontier ablating L0→L4 on
-`pass^k × violation rate × over-block rate × $/task × tokens/task`.
+`task success × violation rate × over-block rate × $/task × tokens/task`.
 
 ## Layout
 
@@ -35,22 +36,43 @@ Requires Python `>=3.12,<3.14` and [`uv`](https://docs.astral.sh/uv/).
 git clone https://github.com/sierra-research/tau2-bench.git vendor/tau2-bench
 git -C vendor/tau2-bench checkout $(grep '^commit' VENDOR_PIN.txt | cut -d= -f2 | tr -d ' ')
 uv sync --extra dev
-cp .env.example .env      # then fill in GROQ_API_KEY / CEREBRAS_API_KEY
+cp .env.example .env      # then fill in GROQ_API_KEY / CEREBRAS_API_KEY / DEEPINFRA_API_KEY
 ```
 
 `tau2` is installed with its `knowledge`, `dev`, and `experiments` extras (declared in
 `pyproject.toml`). `knowledge` is **required** — it supplies `rank-bm25` and the retrieval
 registry that L1 builds on. `voice` and `gym` are deliberately skipped.
 
-## Verifying provider connectivity
+## Costs
 
-Model strings must be verified against the installed litellm's provider map before use;
-Groq's gpt-oss naming has changed historically.
+Prices are read from the hosts, never typed. Every `dry_run` and `baseline` command prints the
+current price and expected cost of each component first, and the actual cost at the end. A live
+run is refused if a price rose by more than 10%, or if it would pass the project budget
+(`cost.project_max_usd`, 25 USD).
 
-```bash
-uv run python -m ccp.verify_models          # static check, no network, no cost
-uv run python -m ccp.verify_models --live   # 1-token call per model (needs API keys)
-```
+| Command (free, no model call) | What it does |
+|---|---|
+| `python -m ccp.prices` | Live prices next to the accepted ones |
+| `python -m ccp.prices --refresh` | Accepts the live prices: rewrites `configs/prices.json`, keeps the old ones in its history |
+| `python -m ccp.costs` | Cost of every run so far and the budget left. `--by component`, `model` or `day`; `--run TEXT` filters; `--json` |
+| `python -m ccp.costs --forecast` | Expected cost of the planned campaign at today's prices |
+
+Totals are list prices times reported tokens, not an invoice. Free-tier calls are billed at
+nothing, and a call that got no answer is counted at the most it could cost (marked `timed_out`).
+
+## Runs and scoring
+
+Run these with the project environment active (`source .venv/bin/activate`).
+
+| Command | What it does |
+|---|---|
+| `python -m ccp.dry_run` | Plan and cost of one T-DEV trial. Add `--live` to run it (paid) |
+| `python -m ccp.baseline --phase pilot` | Plan and cost of L0 on T-DEV, 1 trial per task. `--phase full` continues to k=3. Add `--live` to run (paid) |
+| `python -m ccp.fitness probe`, `trial`, `compare`, `decide` | M0b, in this order: effort check at 3 levels, 1 trial per agent (`compare --default-only` runs the default agent alone, `compare --only deepseek` the named one), 3 agents x 40 trials, the fixed decision rule. Add `--live` to run the first three (paid, 5 USD cap) |
+| `python -m ccp.violations --run <save_to>` | Scores a saved run with the policy rules R1-R5. Free, repeatable |
+
+A run directory made with other settings is refused, and `test` tasks stay locked until the
+`spec-freeze` tag exists.
 
 ## Dependency constraint
 
@@ -78,6 +100,8 @@ uv run mlflow server --host 127.0.0.1 --port 5000 \
 - `.mlflow/` is gitignored; run artefacts are never committed.
 - UI: http://127.0.0.1:5000. Experiments: `ccp-dry-runs`, `ccp-telecom` (the ladder; rungs are
   LoggedModels named `ccp-L0`, ...).
+- M0b is in `ccp-model-fitness`: `probe`, each trial, each candidate and `decide` are separate runs.
+- Find trials that broke a rule: trace filter ``tags.`ccp.violated` = 'true'``. `ccp.rules_broken` names the rules.
 - Configuration: `tracking:` in `configs/config.yaml`. `--no-tracking` disables it for one run.
 
 | Command | What it does |

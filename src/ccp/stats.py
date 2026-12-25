@@ -96,6 +96,55 @@ def _interval(samples: np.ndarray, level: float) -> tuple[float, float]:
     return float(lo), float(hi)
 
 
+#: Named in the output next to every interval, so a one-sided bound is never read
+#: as a two-sided interval.
+CI_BOOTSTRAP = "stratified bootstrap over tasks"
+CI_ONE_SIDED = "one-sided bound over tasks (every task scored the same extreme)"
+
+
+def interval(
+    values: np.ndarray, boot: np.ndarray, level: float
+) -> tuple[list[float], str]:
+    """Interval of a mean of scores in [0, 1], and the method that produced it.
+
+    When every task scores 0 the bootstrap has no spread and would report [0, 0],
+    which reads as certainty. The one-sided bound is the largest rate that still
+    gives n zeros with probability 1 - level: 7.2% for 0 of 40. Mirrored at 1.
+    """
+    bound = 1.0 - (1.0 - level) ** (1.0 / values.size)
+    if np.all(values == 0.0):
+        return [0.0, bound], CI_ONE_SIDED
+    if np.all(values == 1.0):
+        return [1.0 - bound, 1.0], CI_ONE_SIDED
+    return list(_interval(boot, level)), CI_BOOTSTRAP
+
+
+def mean_with_ci(
+    values: Mapping[str, float],
+    strata: Mapping[str, str],
+    resamples: int,
+    level: float,
+    seed: int,
+) -> dict[str, Any]:
+    """Mean over tasks of one per-task score in [0, 1], with its interval."""
+    if not values:
+        raise ValueError("no task scores")
+    ids = sorted(values)
+    xs = np.array([values[t] for t in ids], dtype=float)
+    boot = stratified_bootstrap(
+        [strata[t] for t in ids], xs, resamples, np.random.default_rng(seed)
+    )
+    ci, method = interval(xs, boot, level)
+    return {
+        "mean": float(xs.mean()),
+        "ci": ci,
+        "ci_level": level,
+        "ci_method": method,
+        "iqm": iqm(xs),
+        "n_tasks": len(ids),
+    }
+
+
 def analyse(
     outcomes: Sequence[TaskOutcome],
     k: int,
@@ -115,19 +164,21 @@ def analyse(
     for name in sorted(set(labels)):
         sel = np.array([lab == name for lab in labels])
         sb = stratified_bootstrap([name] * int(sel.sum()), scores[sel], resamples, rng)
-        lo, hi = _interval(sb, level)
+        s_ci, s_method = interval(scores[sel], sb, level)
         per_stratum[name] = {
             "n_tasks": int(sel.sum()),
             f"pass^{k}": float(scores[sel].mean()),
-            "ci": [lo, hi],
+            "ci": s_ci,
+            "ci_method": s_method,
         }
-    lo, hi = _interval(boot, level)
+    ci, method = interval(scores, boot, level)
     return {
         "k": k,
         "n_tasks": len(outcomes),
         "n_trials": sum(len(o.rewards) for o in outcomes),
         f"pass^{k}": float(scores.mean()),
-        "ci": [lo, hi],
+        "ci": ci,
+        "ci_method": method,
         "ci_level": level,
         "iqm_success_rate": iqm(rates),
         "bootstrap": {"resamples": resamples, "seed": seed, "sd": float(boot.std())},

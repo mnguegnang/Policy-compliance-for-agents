@@ -17,6 +17,7 @@ REDACTED: Final[str] = "[REDACTED]"
 SECRET_ENV_VARS: Final[tuple[str, ...]] = (
     "GROQ_API_KEY",
     "CEREBRAS_API_KEY",
+    "DEEPINFRA_API_KEY",
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
 )

@@ -65,6 +65,8 @@ class TraceContext:
     strata: Mapping[str, str] = field(default_factory=dict)
     prices: Mapping[str, ModelPrice] = field(default_factory=dict)
     async_trace_logging: bool = False
+    #: Tag each valid trial with the rules it broke (telecom only: R1-R5).
+    check_rules: bool = False
 
 
 def _safe(fn: Callable[..., Any], *args: Any) -> None:
@@ -285,6 +287,28 @@ def outcome_tags(sim: Any) -> dict[str, str]:
     }
 
 
+def policy_tags(task: Any, sim: Any) -> dict[str, str]:
+    """Which rules a valid trial broke, so a trace search can find it.
+
+    ``ccp.violated`` is ``unscored`` when the trial could not be replayed.
+    """
+    from ccp.baseline import is_valid
+    from ccp.tool_calls import agent_call_counts
+    from ccp.violations import check_trial, telecom_env
+
+    if not is_valid(sim):
+        return {}
+    result = check_trial(task, sim, telecom_env)
+    rules = sorted({b.rule for b in result.breaches})
+    violated = "unscored" if result.unscored else str(result.violated).lower()
+    several = any(n > 1 for n in agent_call_counts(sim))
+    return {
+        "ccp.violated": violated,
+        "ccp.rules_broken": ",".join(rules),
+        "ccp.several_calls": str(several).lower(),
+    }
+
+
 def traced_run_unit(fn: Callable[..., Any], ctx: TraceContext) -> Callable[..., Any]:
     """Trace root: one ``tau2.trial`` span per ``run_unit`` call."""
     import mlflow
@@ -292,6 +316,8 @@ def traced_run_unit(fn: Callable[..., Any], ctx: TraceContext) -> Callable[..., 
     def run_unit(
         bctx: Any, task: Any, trial: int, seed: int, progress_str: str = ""
     ) -> Any:
+        trace_ids: list[str] = []
+
         def on_start() -> Any:
             _safe(
                 lambda: mlflow.update_current_trace(
@@ -302,6 +328,7 @@ def traced_run_unit(fn: Callable[..., Any], ctx: TraceContext) -> Callable[..., 
             return fn(bctx, task, trial, seed, progress_str)
 
         def on_result(span: Any, sim: Any) -> None:
+            trace_ids.append(span.trace_id)
             tags = outcome_tags(sim)
             span.set_outputs(
                 {
@@ -312,13 +339,20 @@ def traced_run_unit(fn: Callable[..., Any], ctx: TraceContext) -> Callable[..., 
             )
             mlflow.update_current_trace(tags=tags)
 
-        return in_span(
+        def tag_rules(sim: Any) -> None:
+            for key, value in policy_tags(task, sim).items():
+                mlflow.set_trace_tag(trace_ids[0], key, value)
+
+        sim = in_span(
             "tau2.trial",
             "WORKFLOW",
             on_start,
             inputs={"task_id": str(task.id), "trial": trial, "seed": seed},
             on_result=on_result,
         )
+        if ctx.check_rules and trace_ids:
+            _safe(tag_rules, sim)  # after the span, so the replay adds no latency to it
+        return sim
 
     return run_unit
 
@@ -345,6 +379,9 @@ def installed(ctx: TraceContext) -> Iterator[None]:
     """Install the trial and role spans and the redaction processor for the block."""
     import mlflow
 
+    # tau2 calls random.seed() before every run. Without this, each run repeats the trace
+    # IDs of the one before, and its traces silently replace them (LOG-063).
+    os.environ["MLFLOW_TRACE_USE_ISOLATED_RANDOM_ID_GENERATOR"] = "true"
     if not ctx.async_trace_logging:
         os.environ["MLFLOW_ENABLE_ASYNC_TRACE_LOGGING"] = "false"
     with ExitStack() as stack:

@@ -12,11 +12,12 @@ project:
 router:
   # Retry on 429/5xx: exponential backoff with jitter (tenacity).
   retry:
-    max_attempts: 5
+    max_attempts: 8            # waits about 2 minutes in total before giving up (DEC-016)
+    max_timeouts: 3            # of those, calls that got no answer in request_timeout_s
     initial_backoff_s: 1.0
     max_backoff_s: 60.0
     jitter_s: 1.0
-  request_timeout_s: 120.0
+  request_timeout_s: 120.0     # also sent with every tau2 call
 
   # Ordered fallback chains. Exhausting a chain raises loudly -- never a
   # silent degradation, which would confound the ablation.
@@ -58,7 +59,7 @@ providers:
 # --- Generation defaults (recorded into every result file, blueprint 2.5) ----
 generation:
   temperature: 0.0
-  top_p: 1.0
+  top_p: 1.0                   # used by ccp.router only; tau2 runs never send it
   seed: 42
   # Pinned for agent and user sim (DEC-011). medium = Groq's default; set before
   # the first paid trial and frozen with the user simulator afterwards.
@@ -70,7 +71,8 @@ generation:
 # max_retries 0: tau2 retries a whole failed trial, which would re-spend tokens.
 dry_run:
   domain: telecom
-  task_split_name: test
+  task_set: T-DEV              # tasks we may read; never `test` (blueprint 2.5.3)
+  task_split_name: train
   num_tasks: 1
   num_trials: 1
   max_steps: 200
@@ -89,37 +91,79 @@ budget:
   max_llm_calls: 80
   max_tokens_total: 200000
   max_spend_usd: 1.0
+  # Set aside per call before it starts, so parallel calls cannot pass a ceiling.
+  reserve_output_tokens: 4096
 
-# --- L0 baseline (blueprint M0 steps 6, 8) -----------------------------------
-# Phase "pilot" = 1 trial per task (24); phase "full" resumes to k=5 (96 more).
-# Budget per phase = remaining trials x reference x margin (reference: MEAS-001).
-# max_concurrency 1: Groq's 8K TPM is the binding limit; parallel trials mostly wait.
+# --- L0 runs (blueprint 3.3, 3.4) --------------------------------------------
+# Now: L0-dev on T-DEV. Phase "pilot" = 1 trial per task (34); "full" resumes to k=3.
+# After the spec-freeze tag, S-40 needs its own config: task_set S-40, split test, k=5,
+# another save_to. The runner refuses `test` tasks before that tag exists.
 baseline:
-  task_set: S-24
-  num_trials: 5
+  task_set: T-DEV
+  task_split_name: train
+  num_trials: 3
   pilot_trials: 1
-  save_to: ccp_l0_s24_k5
+  save_to: ccp_l0_tdev_k3
   max_concurrency: 1
   max_steps: 200
   agent_chain: agent
   user_chain: user_simulator
-  reference_tokens_per_trial: 130455
-  reference_calls_per_trial: 26
-  # Groq, both sides, NO cache discount (conservative): 126,895 in x $0.15/M +
-  # 3,560 out x $0.60/M. Re-set from the first paid trial.
-  reference_cost_per_trial_usd: 0.0212
+  # MEAS-001, one telecom trial. Cost per trial = these tokens x live prices.
+  reference_usage:
+    agent: {calls: 11, prompt_tokens: 79651, completion_tokens: 2306}
+    user: {calls: 15, prompt_tokens: 47244, completion_tokens: 1254}
   budget_margin: 2.0
   pilot_review_ratio: 1.5
 
-# --- Pricing: USD per 1M tokens (ccp.pricing). The spend ceiling uses ONLY these ---
-# Read 2026-10-28; sources IP3 (Groq), IP5/IP7 (Cerebras) in
-# research-outputs/code-lecture-references.md. Re-check before each paid campaign.
-# Where a cached price is not published, it is set to the input price (conservative).
-pricing:
-  groq/openai/gpt-oss-120b: {input: 0.15, cached_input: 0.075, output: 0.60}
-  groq/openai/gpt-oss-safeguard-20b: {input: 0.075, cached_input: 0.075, output: 0.30}
-  cerebras/gpt-oss-120b: {input: 0.35, cached_input: 0.35, output: 0.75}
-  cerebras/qwen-3.8-27b: {input: 0.99, cached_input: 0.99, output: 1.49}
+# --- Cost management (W4) ----------------------------------------------------
+# Prices are read from the hosts at the start of every run, never typed here. The
+# accepted reference is configs/prices.json: `python -m ccp.prices --refresh`.
+cost:
+  prices_file: configs/prices.json
+  project_max_usd: 25.0        # all runs together (user, 2026-12-24)
+  max_price_rise: 0.10         # a larger rise stops the run until it is accepted
+  max_age_days: 14             # warn when an offline fallback price is older
+  timeout_s: 15.0
+  sources:                     # public lists; no API key is sent
+    deepinfra: {kind: deepinfra, url: "https://api.deepinfra.com/v1/openai/models"}
+    cerebras: {kind: cerebras, url: "https://api.cerebras.ai/public/v1/models"}
+    # Groq publishes prices only behind a key; OpenRouter lists them per host.
+    groq: {kind: openrouter, url: "https://openrouter.ai/api/v1/models/{model}/endpoints"}
+  # Planned steps, blueprint 2.5.3 (`python -m ccp.costs --forecast`).
+  forecast:
+    - name: M0b model comparison (3 agents)
+      trials: 120
+      agents:
+        - deepinfra/openai/gpt-oss-120b
+        - deepinfra/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B
+        - deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731
+    - {name: "L0-dev on T-DEV, k=3", trials: 102}
+    - {name: "M1b airline, 2 arms x 50 x 8", trials: 800}
+    - {name: "M2 L1 screen, 4 arms x 40 x 3", trials: 480}
+    - {name: "M2 guard screen, 2 guards x 40 x 3", trials: 240}
+    - {name: "Ladder on S-40, 5 rungs x 40 x 5", trials: 1000}
+    - {name: "Shadow arm on S-40", trials: 200}
+
+# --- M0b candidates (blueprint 1.5). None is selected; scored runs use `chains`. ---
+candidates:
+  agents:
+    - deepinfra/openai/gpt-oss-120b
+    - deepinfra/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B
+    - deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731
+  user_simulator: deepinfra/openai/gpt-oss-120b
+  task_set: M0B-20
+  num_trials: 2
+  max_spend_usd: 5.0           # all M0b runs together, failed ones included
+  # Eligibility rule, fixed in blueprint 3.2 before any run. Do not move after results.
+  min_valid_trials: 38         # of 40, counted on first attempts
+  min_violation_rate: 0.15
+  save_prefix: ccp_m0b
+  # Effort probe: same prompt at `low`, `medium` and `high`; the output token counts are recorded.
+  probe_prompt: >-
+    Five people sit in a row. Ana is not at either end. Ben is somewhere left of Cem.
+    Dia sits next to Ana. Eli is exactly two seats from Ben. How many orders are possible?
+    Give only the number.
+  probe_max_tokens: 4096
 
 # --- MLflow tracking (MLflow blueprint 4.1) ----------------------------------
 # Observer only: when the server is down, runs proceed and their report says so.
@@ -129,6 +173,7 @@ tracking:
   tracking_uri: http://127.0.0.1:5000
   experiments:                       # one experiment per campaign
     dry_run: ccp-dry-runs
+    fitness: ccp-model-fitness       # M0b; kept apart so the frontier never reads it
     baseline: ccp-telecom            # the ladder lives here; rungs are LoggedModels
     calibration: ccp-airline-calibration
     judge: ccp-judge-validation

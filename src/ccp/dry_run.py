@@ -4,7 +4,8 @@ Runs exactly one tau2 trial with the budget guard installed on tau2's only
 text-path LLM entry point, measures tokens on both sides, and extrapolates to
 the full S-40 x k run.
 
-Without ``--live`` the command prints the plan and makes no network call. The
+Without ``--live`` the command prints the plan and the expected cost. It reads public
+price lists but calls no model. The
 live call spends the user's free-tier quota, so the user runs it::
 
     python -m ccp.dry_run --live
@@ -22,12 +23,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-from ccp.backoff import with_transient_retry
+from ccp import components, costs, preflight
+from ccp.backoff import with_account_stop, with_timeout_charge, with_transient_retry
 from ccp.budget import BudgetGuard
 from ccp.compat import with_standard_tool_calls
 from ccp.config import REPO_ROOT, Config, RetryConfig, Secrets
-from ccp.pricing import PricingError, require_prices
+from ccp.preflight import EXIT_UNPRICED_MODEL as EXIT_UNPRICED_MODEL
+from ccp.preflight import Refused
+from ccp.provenance import settings
 from ccp.router import MultiProviderRouter
+from ccp.subsets import load_frozen
 from ccp.tracing import TraceContext
 from ccp.tracking import (
     campaign_run,
@@ -46,13 +51,16 @@ from ccp.tracking import (
 EXIT_BUDGET_BREACH = 2
 EXIT_MISSING_CREDENTIALS = 3
 EXIT_INVALID_MEASUREMENT = 4
-EXIT_UNPRICED_MODEL = 7
 
 #: Harness failures: the trial never ran as a dialogue, so its tokens measure
 #: the crash, not the task (LOG-040). Agent/user errors are real outcomes.
 INVALID_TERMINATIONS = frozenset({"infrastructure_error", "unexpected_error"})
 
-_ENV_KEYS = {"groq": "GROQ_API_KEY", "cerebras": "CEREBRAS_API_KEY"}
+_ENV_KEYS = {
+    "groq": "GROQ_API_KEY",
+    "cerebras": "CEREBRAS_API_KEY",
+    "deepinfra": "DEEPINFRA_API_KEY",
+}
 
 
 @dataclass
@@ -75,7 +83,9 @@ def plan(cfg: Config) -> dict[str, Any]:
     dr = cfg.dry_run
     return {
         "domain": dr.domain,
+        "task_set": dr.task_set,
         "task_split_name": dr.task_split_name,
+        "task_ids": task_ids(cfg),
         "num_tasks": dr.num_tasks,
         "num_trials": dr.num_trials,
         "max_steps": dr.max_steps,
@@ -83,6 +93,14 @@ def plan(cfg: Config) -> dict[str, Any]:
         "user_model": router.chain(dr.user_chain)[0],
         "budget": cfg.budget.model_dump(),
     }
+
+
+def task_ids(cfg: Config) -> list[str] | None:
+    """The first ``num_tasks`` tasks of the dry-run set (``None``: tau2 picks)."""
+    dr = cfg.dry_run
+    if dr.task_set is None:
+        return None
+    return list(load_frozen(dr.task_set)["task_ids"][: dr.num_tasks])
 
 
 def run_models(
@@ -124,7 +142,11 @@ def export_keys(secrets: Secrets) -> None:
 
     Never overwrites a key already set in the environment.
     """
-    values = {"groq": secrets.groq_api_key, "cerebras": secrets.cerebras_api_key}
+    values = {
+        "groq": secrets.groq_api_key,
+        "cerebras": secrets.cerebras_api_key,
+        "deepinfra": getattr(secrets, "deepinfra_api_key", None),
+    }
     for provider, var in _ENV_KEYS.items():
         secret = values[provider]
         if secret is not None and not os.environ.get(var):
@@ -141,7 +163,8 @@ def guarded_tau2(
 
     Calls are also adapted to the standard tool-call format (``ccp.compat``)
     and, if ``retry`` is given, retried on transient faults (``ccp.backoff``).
-    Order: the guard admits one logical call; retries of it are free 429s.
+    Order: the guard admits one logical call; retries of it are free 429s, except
+    that each try without an answer is charged.
     If ``trace`` is given, each trial becomes one MLflow trace (``ccp.tracing``);
     the LLM span is outermost, so a refused call is still recorded.
 
@@ -153,25 +176,26 @@ def guarded_tau2(
     from ccp import tracing
 
     original = llm_utils.completion
-    inner = with_standard_tool_calls(original)
+    inner = with_timeout_charge(with_standard_tool_calls(original), guard)
     if trace is not None:
         inner = tracing.count_attempts(inner)
     if retry is not None:
         inner = with_transient_retry(
             inner,
             retry,
-            on_exhausted=lambda exc: guard.halt(
-                f"provider still failing after {retry.max_attempts} attempts "
+            on_exhausted=lambda exc, attempts: guard.halt(
+                f"provider still failing after {attempts} attempts "
                 f"({type(exc).__name__}); re-run later to resume"
             ),
         )
-    outer = guard.wrap(inner)
+    outer = guard.wrap(with_account_stop(inner, guard.halt))
     if trace is not None:
         outer = tracing.traced_completion(outer, trace, guard)
     llm_utils.completion = outer
     try:
-        with tracing.installed(trace) if trace is not None else nullcontext():
-            yield
+        with components.installed():
+            with tracing.installed(trace) if trace is not None else nullcontext():
+                yield
     finally:
         llm_utils.completion = original
 
@@ -226,20 +250,20 @@ def run_live(
 
     p = plan(cfg)
     dr = cfg.dry_run
-    gen = cfg.generation.tau2_llm_args()
     run_cfg = TextRunConfig(
         domain=dr.domain,
         task_split_name=dr.task_split_name,
-        num_tasks=dr.num_tasks,
+        task_ids=p["task_ids"],
+        num_tasks=None if p["task_ids"] else dr.num_tasks,
         num_trials=dr.num_trials,
         max_steps=dr.max_steps,
         max_retries=dr.max_retries,
         max_concurrency=1,
         seed=cfg.generation.seed,
         llm_agent=p["agent_model"],
-        llm_args_agent=dict(gen),
+        llm_args_agent=cfg.tau2_llm_args(p["agent_model"]),
         llm_user=p["user_model"],
-        llm_args_user=dict(gen),
+        llm_args_user=cfg.tau2_llm_args(p["user_model"]),
         save_to=save_to,
     )
     with guarded_tau2(guard, cfg.router.retry, trace):
@@ -306,8 +330,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg.dry_run.domain = args.domain
         if args.domain != "telecom":
             cfg.dry_run.task_split_name = None
-    print(json.dumps({"plan": plan(cfg)}, indent=2))
-    if not args.live:
+            cfg.dry_run.task_set = None
+    return run_once(cfg, args.live)
+
+
+def run_once(cfg: Config, live: bool, label: str = "dry_run") -> int:
+    """One measured trial. ``label`` names the report and the ledger."""
+    kind = "dry_run" if label == "dry_run" else "fitness"
+    out_dir = REPO_ROOT / cfg.paths.results_dir
+    p = plan(cfg)
+    models = run_models(p["agent_model"], p["user_model"])
+    check = preflight.load_prices(cfg, models)
+    expected = costs.estimate(
+        cfg.pricing,
+        {"agent": p["agent_model"], "user": p["user_model"]},
+        cfg.baseline.reference_usage,
+        cfg.dry_run.num_tasks * cfg.dry_run.num_trials,
+        "MEAS-001: 1 measured telecom trial",
+    )
+    print(json.dumps({"plan": p}, indent=2))
+    preflight.show(expected, check)
+    if not live:
         print("Plan only. Re-run with --live to spend API quota or credit.")
         return 0
 
@@ -316,28 +359,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     if missing:
         print(f"Missing API key(s) for: {sorted(missing)}", file=sys.stderr)
         return EXIT_MISSING_CREDENTIALS
-    p = plan(cfg)
     try:
-        require_prices(cfg.pricing, run_models(p["agent_model"], p["user_model"]))
-    except PricingError as exc:
+        preflight.refuse_if_unsafe(cfg, models, check, expected, out_dir)
+    except Refused as exc:
         print(f"Refusing to run: {exc}", file=sys.stderr)
-        return EXIT_UNPRICED_MODEL
+        return exc.code
     export_keys(secrets)
+    cfg.budget.max_spend_usd = preflight.spend_ceiling(
+        cfg, out_dir, cfg.budget.max_spend_usd
+    )
 
-    out_dir = REPO_ROOT / cfg.paths.results_dir
     out_dir.mkdir(parents=True, exist_ok=True)  # a crash before call 1 still reports
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     guard = BudgetGuard(
         limits=cfg.budget,
-        ledger_path=out_dir / f"dry_run_{stamp}.ledger.jsonl",
+        ledger_path=out_dir / f"{label}_{stamp}.ledger.jsonl",
         prices=cfg.pricing,
     )
-    save_to = f"ccp_dry_run_{cfg.dry_run.domain}_{stamp}"
-    report_path = out_dir / f"dry_run_{stamp}.json"
-    with campaign_run(cfg, "dry_run", save_to, "dry_run") as run:
-        log_run_context(
-            run, run_params(cfg, p, "dry_run"), context_tags("dry_run", save_to)
-        )
+    save_to = f"ccp_{label}_{cfg.dry_run.domain}_{stamp}"
+    report_path = out_dir / f"{label}_{stamp}.json"
+    with campaign_run(cfg, kind, save_to, "dry_run") as run:
+        log_run_context(run, run_params(cfg, p, "dry_run"), context_tags(kind, save_to))
         trace = None
         if run.active:
             ensure_rung_model(run, "L0", rung_params(cfg, p, cfg.dry_run.max_steps))
@@ -347,9 +389,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 strata=strata_slugs(cfg.dry_run.domain),
                 prices=cfg.pricing,
                 async_trace_logging=cfg.tracking.async_trace_logging,
+                check_rules=cfg.dry_run.domain == "telecom",
             )
         simulations = run_live(cfg, guard, save_to, trace)
         report = summarise(simulations, guard, cfg)
+        report["prices"] = check.as_dict()
+        report["costs"] = {
+            "estimate": expected,
+            **costs.settle(expected, report["guard"]),
+        }
+        report["settings"] = settings(
+            cfg, p["agent_model"], p["user_model"], guard.sent_args
+        )
         report["mlflow"] = run.report_block()
         _write(report_path, report)  # I1: the report exists before MLflow is told
         run.call(_tag_measurement, report)
@@ -361,6 +412,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report["mlflow"] = run.report_block()
             _write(report_path, report)
     print(json.dumps(report["estimate"], indent=2))
+    print(costs.format_settled(report["costs"], costs.budget_state(cfg, out_dir)))
     print(f"Report: {report_path}")
     if code == EXIT_BUDGET_BREACH:
         print(f"HALTED by budget guard: {guard.breach}", file=sys.stderr)

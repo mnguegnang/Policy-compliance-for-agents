@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from tau2.metrics.agent_metrics import pass_hat_k as tau2_pass_hat_k
 
 from ccp import stats
 from ccp.stats import TaskOutcome
@@ -36,8 +37,6 @@ MIXED = outcomes(
 class TestEstimators:
     @given(n=st.integers(1, 8), c=st.integers(0, 8), k=st.integers(1, 8))
     def test_pass_hat_k_matches_tau2(self, n: int, c: int, k: int) -> None:
-        from tau2.metrics.agent_metrics import pass_hat_k as tau2_pass_hat_k
-
         c = min(c, n)
         if k > n:
             with pytest.raises(ValueError):
@@ -77,6 +76,10 @@ class TestEstimators:
         assert got == [TaskOutcome("a", "<=3", (1.0, 0.0))]
 
 
+def test_only_a_full_reward_is_a_success() -> None:
+    assert TaskOutcome("a", "<=3", (1.0, 0.5, 0.0)).successes == 1
+
+
 class TestBootstrap:
     def test_resampling_preserves_stratum_sizes(self) -> None:
         """The mean of a stratum indicator is constant iff resampling is within strata."""
@@ -102,9 +105,40 @@ class TestBootstrap:
             MIXED, 5, RES, LEVEL, SEED
         )
 
-    def test_all_success_has_a_degenerate_ci(self) -> None:
-        ok = outcomes({t: ("<=3", (1, 1, 1)) for t in "abc"})
-        assert stats.analyse(ok, 3, RES, LEVEL, SEED)["ci"] == [1.0, 1.0]
+    @pytest.mark.parametrize("reward,mirrored", [(0.0, False), (1.0, True)])
+    def test_same_score_everywhere_gives_a_one_sided_bound(
+        self, reward: float, mirrored: bool
+    ) -> None:
+        """0 of 40 tasks is not proof of 0: the bound is 7.2% (blueprint v3, W5)."""
+        ids = [f"t{i}" for i in range(40)]
+        a = stats.analyse(
+            outcomes({t: ("<=3", (reward,) * 5) for t in ids}), 5, 100, LEVEL, SEED
+        )
+        expected = [1 - 0.0722, 1.0] if mirrored else [0.0, 0.0722]
+        for block in (a, a["strata"]["<=3"]):
+            assert block["ci"] == pytest.approx(expected, abs=1e-4)
+            assert block["ci_method"] == stats.CI_ONE_SIDED
+
+    def test_interval_covers_its_stated_level(self) -> None:
+        """A 90% interval must not be labelled 95%: compare with exact quantiles."""
+        boot = np.linspace(0.0, 1.0, 1001)
+        ci, method = stats.interval(np.array([0.0, 1.0]), boot, 0.95)
+        assert ci == pytest.approx([0.025, 0.975]) and method == stats.CI_BOOTSTRAP
+        assert stats.analyse(MIXED, 5, RES, LEVEL, SEED)["ci_level"] == LEVEL
+
+    def test_bootstrap_spread_is_the_real_spread(self) -> None:
+        """2 tasks, one always and one never solved: sd of the mean is 1/sqrt(8)."""
+        two = outcomes({"a": ("<=3", (1, 1)), "b": ("<=3", (0, 0))})
+        sd = stats.analyse(two, 2, 20_000, LEVEL, SEED)["bootstrap"]["sd"]
+        assert sd == pytest.approx(8**-0.5, abs=0.01)
+
+    def test_mean_with_ci_is_a_plain_mean_over_tasks(self) -> None:
+        strata = {"a": "x", "b": "x", "c": "y"}
+        m = stats.mean_with_ci({"a": 0.0, "b": 0.5, "c": 1.0}, strata, RES, LEVEL, SEED)
+        assert m["mean"] == pytest.approx(0.5) and m["n_tasks"] == 3
+        assert m["ci"][0] < 0.5 < m["ci"][1]
+        with pytest.raises(ValueError):
+            stats.mean_with_ci({}, strata, RES, LEVEL, SEED)
 
     def test_permuting_tasks_keeps_point_estimate_and_iqm(self) -> None:
         """MR: task order carries no information."""

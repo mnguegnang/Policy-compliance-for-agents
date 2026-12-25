@@ -320,3 +320,10 @@ def test_provider_of_parses_nested_prefixes() -> None:
     assert provider_of("groq/openai/gpt-oss-120b") == "groq"
     assert provider_of("cerebras/gpt-oss-120b") == "cerebras"
     assert provider_of("bare-model") == "unknown"
+
+
+def test_cerebras_shaped_key_is_removed_completely() -> None:
+    """The generic ``sk-`` pattern alone would leave the leading ``c`` behind."""
+    from ccp.redaction import REDACTED, redact
+
+    assert redact("csk-" + "A" * 28) == REDACTED

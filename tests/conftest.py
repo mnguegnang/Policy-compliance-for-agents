@@ -7,13 +7,17 @@ commit, and a CI that spends money is a CI you will switch off.
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 from typing import Any
 
 import litellm
 import pytest
 
+import ccp.prices
 from ccp.config import Config, GenerationConfig, RetryConfig, RouterConfig
+
+os.environ.setdefault("MLFLOW_DISABLE_TELEMETRY", "true")
 
 # Two-provider chain mirroring the real `reasoning` chain, plus a
 # single-deployment chain for isolating "no fallback available" behaviour.
@@ -117,3 +121,13 @@ def _tracking_off(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def messages() -> list[dict[str, Any]]:
     return [{"role": "user", "content": "hello"}]
+
+
+@pytest.fixture(autouse=True)
+def _no_live_prices(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Price hosts are unreachable in tests: runs fall back to configs/prices.json."""
+
+    def offline(url: str, timeout_s: float) -> Any:
+        raise ccp.prices.PriceFetchError("offline in tests")
+
+    monkeypatch.setattr(ccp.prices, "fetch_json", offline)

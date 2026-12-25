@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 import ccp.subsets as sub
+from ccp.escalation import transfer_tasks
 
 
 @pytest.fixture(scope="module")
@@ -58,6 +59,39 @@ class TestFrozenSets:
         ids = set(sub.load_frozen(name)["task_ids"])
         assert ids <= set(splits["test"])
         assert not ids & set(splits["train"])
+
+    def test_dev_and_screen_split_train_and_never_touch_test(self, split: Any) -> None:
+        """Overlap would raise no error anywhere else (blueprint v3 §2.5.3)."""
+        splits, actions = split
+        dev, screen, final = (
+            set(sub.load_frozen(n)["task_ids"]) for n in ("T-DEV", "T-SCREEN", "S-40")
+        )
+        assert (len(dev), len(screen), len(final)) == (34, 40, 40)
+        assert not dev & screen and not dev & final and not screen & final
+        assert dev | screen == set(splits["train"])
+        gold = transfer_tasks()
+        assert len(dev & gold) == len(screen & gold) == 4
+        rebuilt = sub.build_t_dev(splits["train"], actions, gold)
+        assert rebuilt == sub.load_frozen("T-DEV")["task_ids"]
+
+    def test_m0b_set_is_a_reproducible_part_of_t_dev(self, split: Any) -> None:
+        _, actions = split
+        dev = sub.load_frozen("T-DEV")["task_ids"]
+        rec, gold = sub.load_frozen("M0B-20"), transfer_tasks()
+        ids = rec["task_ids"]
+        assert len(set(ids)) == 20 and set(ids) <= set(dev)
+        assert ids == sub.build_m0b(dev, actions, gold) and len(set(ids) & gold) == 2
+        for name, n in sub.load_frozen("T-DEV")["strata"].items():
+            assert abs(rec["strata"][name] - 20 * n / 34) < 1
+
+    def test_dev_and_screen_have_similar_strata(self, split: Any) -> None:
+        dev, screen = (sub.load_frozen(n)["strata"] for n in ("T-DEV", "T-SCREEN"))
+        for name in sub.STRATA:
+            assert abs(dev[name] / 34 - screen[name] / 40) < 0.05
+
+    def test_disclosed_task_is_in_s40_only(self) -> None:
+        assert sub.DISCLOSED_S40_TASK in sub.load_frozen("S-40")["task_ids"]
+        assert sub.DISCLOSED_S40_TASK not in sub.load_frozen("T-DEV")["task_ids"]
 
     def test_different_seed_gives_different_draw(self, split: Any) -> None:
         splits, actions = split

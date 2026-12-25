@@ -17,6 +17,7 @@ import ccp.budget as budget_mod
 import ccp.dry_run as dr
 from ccp.budget import BudgetExceededError, BudgetGuard
 from ccp.config import BudgetConfig, Config
+from ccp.subsets import load_frozen
 
 
 @pytest.fixture
@@ -156,7 +157,7 @@ class TestMain:
     ) -> None:
         assert dr.main(["--domain", "mock"]) == 0
         out = capsys.readouterr().out
-        plan = json.loads(out[: out.index("Plan only")])["plan"]
+        plan = json.loads(out[: out.index("COST ESTIMATE")])["plan"]
         assert plan["domain"] == "mock" and plan["task_split_name"] is None
 
 
@@ -361,13 +362,16 @@ class TestRunLive:
             cfg.generation.reasoning_effort
         )
         assert seen["cfg"].llm_args_user == seen["cfg"].llm_args_agent
+        ids = load_frozen("T-DEV")["task_ids"]
+        assert seen["cfg"].task_ids == ids[:1] and seen["cfg"].num_tasks is None
+        assert seen["cfg"].task_split_name == "train"  # never a test task (v3 2.5.3)
 
 
 def test_unpriced_model_refused_before_any_call(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
     cfg = Config.load()
-    cfg.pricing = {}
+    cfg.cost.prices_file = "configs/no_such_file.json"
     monkeypatch.setattr(dr.Config, "load", classmethod(lambda c, p=None: cfg))
     monkeypatch.setattr(dr, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(dr, "run_live", lambda *a: pytest.fail("ran live"))

@@ -14,7 +14,7 @@ import yaml
 from pydantic import BaseModel, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from ccp.pricing import ModelPrice
+from ccp.pricing import ModelPrice, PriceBook
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "config.yaml"
@@ -35,6 +35,7 @@ class Secrets(BaseSettings):
 
     groq_api_key: SecretStr | None = Field(default=None, alias="GROQ_API_KEY")
     cerebras_api_key: SecretStr | None = Field(default=None, alias="CEREBRAS_API_KEY")
+    deepinfra_api_key: SecretStr | None = Field(default=None, alias="DEEPINFRA_API_KEY")
     otel_endpoint: str | None = Field(default=None, alias="OTEL_EXPORTER_OTLP_ENDPOINT")
 
     def available_providers(self) -> set[str]:
@@ -44,13 +45,17 @@ class Secrets(BaseSettings):
             out.add("groq")
         if self.cerebras_api_key and self.cerebras_api_key.get_secret_value().strip():
             out.add("cerebras")
+        if self.deepinfra_api_key and self.deepinfra_api_key.get_secret_value().strip():
+            out.add("deepinfra")
         return out
 
 
 class RetryConfig(BaseModel):
     """Exponential backoff with jitter, applied to 429/5xx (blueprint 4.5)."""
 
-    max_attempts: int = Field(default=5, ge=1)
+    max_attempts: int = Field(default=8, ge=1)
+    #: A call without an answer costs a full timeout, so fewer of those are allowed.
+    max_timeouts: int = Field(default=3, ge=1)
     initial_backoff_s: float = Field(default=1.0, gt=0)
     max_backoff_s: float = Field(default=60.0, gt=0)
     jitter_s: float = Field(default=1.0, ge=0)
@@ -82,12 +87,27 @@ class GenerationConfig(BaseModel):
     # tau-bench retail moving 49.4 -> 67.8 from low to high (DEC-011), so it is pinned.
     reasoning_effort: Literal["low", "medium", "high"] = "medium"
 
-    def tau2_llm_args(self) -> dict[str, Any]:
-        """Generation args passed to tau2 for both agent and user simulator."""
-        return {
+    def tau2_llm_args(self, model: str = "") -> dict[str, Any]:
+        """Generation args passed to tau2 for one side (agent or user simulator).
+
+        Our own retry layer must be the only one. ``num_retries`` 0: tau2 fills in 3
+        when it is absent (20 attempts instead of 5). LiteLLM also passes it on as
+        ``max_retries``, but drops that for DeepInfra unless allowed here, and the
+        OpenAI client then retries twice more (15). DeepInfra: LiteLLM 1.82.6 drops
+        ``reasoning_effort`` and ``seed`` silently unless they are allowed by name.
+        """
+        args: dict[str, Any] = {
             "temperature": self.temperature,
             "reasoning_effort": self.reasoning_effort,
+            "num_retries": 0,
         }
+        if model.startswith("deepinfra/"):
+            args["allowed_openai_params"] = [
+                "reasoning_effort",
+                "seed",
+                "max_retries",
+            ]
+        return args
 
 
 class DryRunConfig(BaseModel):
@@ -98,7 +118,9 @@ class DryRunConfig(BaseModel):
     """
 
     domain: str = "telecom"
-    task_split_name: str | None = "test"
+    #: Dry runs use tasks we are allowed to read, never ``test`` (blueprint 2.5.3).
+    task_set: str | None = "T-DEV"
+    task_split_name: str | None = "train"
     num_tasks: int = Field(default=1, ge=1)
     num_trials: int = Field(default=1, ge=1)
     max_steps: int = Field(default=200, ge=1)
@@ -111,6 +133,18 @@ class DryRunConfig(BaseModel):
     shrink_trigger_tokens_per_trial: int = Field(default=90_000, ge=1)
 
 
+class ComponentUsage(BaseModel):
+    """Mean LLM usage of one component (agent, user, ...) in one trial."""
+
+    calls: float = Field(ge=0)
+    prompt_tokens: float = Field(ge=0)
+    completion_tokens: float = Field(ge=0)
+
+    @property
+    def total_tokens(self) -> int:
+        return int(self.prompt_tokens + self.completion_tokens)
+
+
 class BaselineConfig(BaseModel):
     """L0 baseline run on the frozen task set (blueprint M0 steps 6, 8).
 
@@ -118,21 +152,38 @@ class BaselineConfig(BaseModel):
     budget for each phase is derived from measured cost, never typed in by hand.
     """
 
-    task_set: str = "S-24"
-    num_trials: int = Field(default=5, ge=1)
+    task_set: str = "T-DEV"
+    task_split_name: str = "train"
+    num_trials: int = Field(default=3, ge=1)
     pilot_trials: int = Field(default=1, ge=1)
-    save_to: str = "ccp_l0_s24_k5"
+    save_to: str = "ccp_l0_tdev_k3"
     max_concurrency: int = Field(default=1, ge=1)
     max_steps: int = Field(default=200, ge=1)
     agent_chain: str = "agent"
     user_chain: str = "user_simulator"
-    # MEAS-001 (n=1). Budget ceilings = remaining trials x per-trial x margin.
-    reference_tokens_per_trial: int = Field(default=130_455, ge=1)
-    reference_calls_per_trial: int = Field(default=26, ge=1)
-    reference_cost_per_trial_usd: float = Field(default=0.0212, ge=0)
+    # MEAS-001 (n=1). Budget ceilings = remaining trials x per-trial x margin. Cost
+    # per trial is never typed in: it is these tokens x the current prices.
+    reference_usage: dict[str, ComponentUsage] = Field(
+        default_factory=lambda: {
+            "agent": ComponentUsage(
+                calls=11, prompt_tokens=79_651, completion_tokens=2_306
+            ),
+            "user": ComponentUsage(
+                calls=15, prompt_tokens=47_244, completion_tokens=1_254
+            ),
+        }
+    )
     budget_margin: float = Field(default=2.0, ge=1.0)
     # Full phase stops for user review if the pilot mean exceeds ratio x reference.
     pilot_review_ratio: float = Field(default=1.5, ge=1.0)
+
+    @property
+    def reference_tokens_per_trial(self) -> int:
+        return sum(u.total_tokens for u in self.reference_usage.values())
+
+    @property
+    def reference_calls_per_trial(self) -> int:
+        return int(sum(u.calls for u in self.reference_usage.values()))
 
 
 class BudgetConfig(BaseModel):
@@ -141,6 +192,54 @@ class BudgetConfig(BaseModel):
     max_llm_calls: int = Field(default=80, ge=1)
     max_tokens_total: int = Field(default=200_000, ge=1)
     max_spend_usd: float = Field(default=1.0, ge=0)
+    #: Output tokens set aside per call before it starts. A call whose output is
+    #: longer can still pass a token or spend ceiling, by the excess only.
+    reserve_output_tokens: int = Field(default=0, ge=0)
+
+
+class PriceSource(BaseModel):
+    """Where a provider's prices are read. All are public: no API key is sent."""
+
+    kind: Literal["deepinfra", "cerebras", "openrouter"]
+    url: str = Field(pattern=r"^https://")
+
+
+class ForecastStep(BaseModel):
+    """One planned campaign step, for ``python -m ccp.costs --forecast``."""
+
+    name: str
+    trials: int = Field(ge=0)
+    #: Agent models; empty means the baseline agent. Trials split evenly.
+    agents: list[str] = Field(default_factory=list)
+
+
+class CostConfig(BaseModel):
+    """Automatic prices and the project-wide budget (W4, user-approved 2026-12-24)."""
+
+    prices_file: str = "configs/prices.json"
+    project_max_usd: float = Field(default=25.0, ge=0)
+    max_price_rise: float = Field(default=0.10, ge=0)
+    max_age_days: float = Field(default=14, gt=0)
+    timeout_s: float = Field(default=15.0, gt=0)
+    sources: dict[str, PriceSource] = Field(default_factory=dict)
+    forecast: list[ForecastStep] = Field(default_factory=list)
+
+
+class CandidatesConfig(BaseModel):
+    """Models compared at M0b (blueprint 1.5, 3.2). None is selected yet."""
+
+    #: The first is the default: it is taken whenever it is eligible.
+    agents: list[str] = Field(default_factory=list)
+    user_simulator: str | None = None
+    task_set: str = "M0B-20"
+    num_trials: int = Field(default=2, ge=1)
+    max_spend_usd: float = Field(default=5.0, ge=0)
+    # Eligibility, fixed in blueprint 3.2 before any run. Do not move after results.
+    min_valid_trials: int = Field(default=38, ge=1)
+    min_violation_rate: float = Field(default=0.15, ge=0, le=1)
+    save_prefix: str = "ccp_m0b"
+    probe_prompt: str = "What is 17 * 23?"
+    probe_max_tokens: int = Field(default=4096, ge=1)
 
 
 class PathsConfig(BaseModel):
@@ -194,7 +293,10 @@ class Config(BaseModel):
     dry_run: DryRunConfig = Field(default_factory=DryRunConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     baseline: BaselineConfig = Field(default_factory=BaselineConfig)
+    #: Filled from ``cost.prices_file``, then replaced by live prices at run start.
     pricing: dict[str, ModelPrice] = Field(default_factory=dict)
+    cost: CostConfig = Field(default_factory=CostConfig)
+    candidates: CandidatesConfig = Field(default_factory=CandidatesConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
     tracking: TrackingConfig = Field(default_factory=TrackingConfig)
     analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)
@@ -205,4 +307,22 @@ class Config(BaseModel):
         cfg_path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
         with open(cfg_path, "r", encoding="utf-8") as fh:
             raw = yaml.safe_load(fh)
-        return cls.model_validate(raw)
+        if "pricing" in raw:
+            raise ValueError(
+                "prices are not typed into config.yaml any more: remove `pricing:` "
+                "and run `python -m ccp.prices --refresh`"
+            )
+        cfg = cls.model_validate(raw)
+        cfg.pricing = cfg.price_book().table()
+        return cfg
+
+    def tau2_llm_args(self, model: str) -> dict[str, Any]:
+        """Everything tau2 sends for one side. Without a timeout, LiteLLM waits 600 s."""
+        return {
+            **self.generation.tau2_llm_args(model),
+            "timeout": self.router.request_timeout_s,
+        }
+
+    def price_book(self) -> PriceBook:
+        """The accepted reference prices on disk (empty if the file is absent)."""
+        return PriceBook.load(REPO_ROOT / self.cost.prices_file)

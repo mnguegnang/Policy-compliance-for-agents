@@ -1,0 +1,87 @@
+{
+  "history": {
+    "groq/openai/gpt-oss-120b": [
+      {
+        "cached_input": 0.075,
+        "input": 0.15,
+        "output": 0.6,
+        "read_at": "2026-10-28T00:00:00Z",
+        "source": "config.yaml at commit 00e51a2 (read by hand)"
+      }
+    ],
+    "groq/openai/gpt-oss-safeguard-20b": [
+      {
+        "cached_input": 0.075,
+        "input": 0.075,
+        "output": 0.3,
+        "read_at": "2026-10-28T00:00:00Z",
+        "source": "config.yaml at commit 00e51a2 (read by hand)"
+      }
+    ]
+  },
+  "quotes": {
+    "cerebras/gpt-oss-120b": {
+      "cached_input": 0.35,
+      "input": 0.35,
+      "output": 0.75,
+      "read_at": "2026-12-24T03:09:49.764831Z",
+      "source": "https://api.cerebras.ai/public/v1/models"
+    },
+    "cerebras/qwen-3.8-27b": {
+      "cached_input": 0.99,
+      "input": 0.99,
+      "output": 1.49,
+      "read_at": "2026-10-28T00:00:00Z",
+      "source": "config.yaml at commit 00e51a2 (read by hand)"
+    },
+    "deepinfra/Qwen/Qwen3.8-27B": {
+      "cached_input": 0.0375,
+      "input": 0.15,
+      "output": 1.875,
+      "read_at": "2026-12-24T01:41:13.525782Z",
+      "source": "https://api.deepinfra.com/v1/openai/models"
+    },
+    "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731": {
+      "cached_input": 0.015,
+      "input": 0.06,
+      "output": 0.18,
+      "read_at": "2026-12-24T03:09:51.016577Z",
+      "source": "https://api.deepinfra.com/v1/openai/models"
+    },
+    "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash": {
+      "cached_input": 0.0042,
+      "input": 0.14,
+      "output": 0.42,
+      "read_at": "2026-12-24T01:41:13.525697Z",
+      "source": "https://api.deepinfra.com/v1/openai/models"
+    },
+    "deepinfra/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B": {
+      "cached_input": 0.075,
+      "input": 0.075,
+      "output": 0.4,
+      "read_at": "2026-12-24T03:09:51.016440Z",
+      "source": "https://api.deepinfra.com/v1/openai/models"
+    },
+    "deepinfra/openai/gpt-oss-120b": {
+      "cached_input": 0.0185,
+      "input": 0.037,
+      "output": 0.17,
+      "read_at": "2026-12-24T03:09:51.016263Z",
+      "source": "https://api.deepinfra.com/v1/openai/models"
+    },
+    "groq/openai/gpt-oss-120b": {
+      "cached_input": 0.17,
+      "input": 0.33,
+      "output": 0.71,
+      "read_at": "2026-12-24T03:09:49.569150Z",
+      "source": "https://openrouter.ai/api/v1/models/openai/gpt-oss-120b/endpoints"
+    },
+    "groq/openai/gpt-oss-safeguard-20b": {
+      "cached_input": 0.09,
+      "input": 0.17,
+      "output": 0.36,
+      "read_at": "2026-12-24T03:09:49.861641Z",
+      "source": "https://openrouter.ai/api/v1/models/openai/gpt-oss-safeguard-20b/endpoints"
+    }
+  }
+}

@@ -15,6 +15,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import hypothesis.strategies as st
+
+# LiteLLM loads this on the first priced call (0.5 s); that is not part of any example.
+import litellm.litellm_core_utils.token_counter  # noqa: F401
 from hypothesis import given, settings
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
 

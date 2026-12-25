@@ -301,7 +301,6 @@ def run_params(cfg: Config, plan: Mapping[str, Any], kind: str) -> dict[str, Any
     params: dict[str, Any] = {
         "seed": gen.seed,
         "temperature": gen.temperature,
-        "top_p": gen.top_p,
         "reasoning_effort": gen.reasoning_effort,
         "agent_model": plan["agent_model"],
         "user_model": plan["user_model"],
@@ -399,8 +398,14 @@ def baseline_metrics(report: Mapping[str, Any]) -> dict[str, float]:
         _put(out, f"t2.tokens_per_trial_max{suffix}", blk["tokens_max"])
         if suffix:
             _put(out, f"n.trials{suffix}", blk["n_trials"])
-    out.update(_guard_metrics(report["guard"]))
+    out.update(guard_metrics(report["guard"]))
     out.update(_analysis_metrics(report.get("analysis") or {}))
+    out.update(_violation_metrics(report.get("violations") or {}))
+    several = report.get("several_calls") or {}
+    _put(out, "t2.several_calls_turn_rate", several.get("turn_rate"))
+    _put(out, "t2.several_calls_trial_rate", several.get("trial_rate"))
+    if "failed_attempts" in report:
+        _put(out, "n.failed_first_attempts", len(report["failed_attempts"]))
     _put(out, "n.valid_trials", s["n_valid_trials"])
     _put(out, "n.invalid_trials", s["n_invalid_trials"])
     return out
@@ -415,6 +420,12 @@ def _analysis_metrics(a: Mapping[str, Any]) -> dict[str, float]:
         _put(out, f"t1.pass_hat_{k}.ci_low", pk["ci"][0])
         _put(out, f"t1.pass_hat_{k}.ci_high", pk["ci"][1])
         _put(out, "t1.iqm_success_rate", pk["iqm_success_rate"])
+    success = (a.get("mean_success") or {}).get("all")
+    if success:
+        _put(out, "t1.mean_success", success["mean"])
+        _put(out, "t1.mean_success.ci_low", success["ci"][0])
+        _put(out, "t1.mean_success.ci_high", success["ci"][1])
+    _put(out, "t2.needless_transfer_rate", a.get("needless_transfer_rate"))
     esc = a.get("escalation")
     if esc:
         _put(out, "t2.escalation_precision", esc["precision"])
@@ -423,17 +434,33 @@ def _analysis_metrics(a: Mapping[str, Any]) -> dict[str, float]:
     return out
 
 
-def _guard_metrics(guard: Mapping[str, Any]) -> dict[str, float]:
+def _violation_metrics(v: Mapping[str, Any]) -> dict[str, float]:
+    """R1-R5 violation rate (the primary metric, tier 2) and its interval."""
+    out: dict[str, float] = {}
+    _put(out, "t2.violation_rate", v.get("violation_rate"))
+    over_tasks = v.get("over_tasks")
+    if over_tasks:
+        _put(out, "t2.violation_rate.ci_low", over_tasks["ci"][0])
+        _put(out, "t2.violation_rate.ci_high", over_tasks["ci"][1])
+    if v:
+        _put(out, "n.trials_with_a_write", v["n_trials_with_a_write"])
+    return out
+
+
+def guard_metrics(guard: Mapping[str, Any]) -> dict[str, float]:
     out: dict[str, float] = {}
     _put(out, "t2.guard_cost_usd", guard.get("cost_usd"))
     _put(out, "t2.guard_total_tokens", guard.get("total_tokens"))
     _put(out, "t2.guard_calls", guard.get("calls"))
+    _put(out, "n.calls_without_answer", guard.get("timeouts"))
+    for name, part in (guard.get("by_component") or {}).items():
+        _put(out, f"t2.cost_usd.{name}", part["cost_usd"])
     return out
 
 
 def dry_run_metrics(report: Mapping[str, Any]) -> dict[str, float]:
     """Metric keys of a dry-run report. An invalid measurement yields no estimate."""
-    out = _guard_metrics(report["guard"])
+    out = guard_metrics(report["guard"])
     trials = report.get("trials") or []
     _put(out, "n.trials", len(trials))
     _put(out, "n.invalid_trials", len(report.get("invalid_trials") or []))
@@ -491,6 +518,34 @@ def log_report(
         )
 
 
+def record_step(
+    cfg: Config,
+    save_to: str,
+    report: dict[str, Any],
+    path: Path,
+    params: Mapping[str, Any],
+    metrics: Mapping[str, float],
+    code: int = 0,
+    ledger: Path | None = None,
+    tags: Mapping[str, str] | None = None,
+) -> None:
+    """Write the JSON report of an M0b step without trials, then log it to MLflow."""
+
+    def write() -> None:
+        path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    write()  # I1: the report exists before MLflow is told
+    with campaign_run(cfg, "fitness", save_to, save_to) as run:
+        log_run_context(
+            run, params, {**context_tags("fitness", save_to), **(tags or {})}
+        )
+        log_summary(run, metrics, step=0)
+        log_report(run, path, ledger)
+        finish(run, code)
+    report["mlflow"] = run.report_block()
+    write()
+
+
 def ensure_rung_model(
     handle: RunHandle, rung: str, params: Mapping[str, Any]
 ) -> str | None:
@@ -539,7 +594,6 @@ def rung_params(cfg: Config, plan: Mapping[str, Any], max_steps: int) -> dict[st
         "agent_model": plan["agent_model"],
         "user_model": plan["user_model"],
         "temperature": gen.temperature,
-        "top_p": gen.top_p,
         "seed": gen.seed,
         "reasoning_effort": gen.reasoning_effort,
         "max_steps": max_steps,

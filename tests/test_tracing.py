@@ -16,6 +16,7 @@ import ccp.tracing as tc
 from ccp.budget import BudgetExceededError, BudgetGuard
 from ccp.config import BudgetConfig, Config, RetryConfig
 from ccp.dry_run import guarded_tau2
+from ccp.pricing import ModelPrice
 
 MODEL = "groq/openai/gpt-oss-120b"
 KEY = "gsk_" + "A" * 28
@@ -201,6 +202,7 @@ class TestSpanTree:
         }
         tags = t.info.tags
         assert tags["ccp.task_id"] == "t1" and tags["ccp.stratum"] == "le3"
+        assert (tags["ccp.trial"], tags["ccp.seed"]) == ("0", "42")
         assert tags["ccp.reward"] == "1.0" and tags["ccp.valid"] == "true"
         assert tags["ccp.termination_reason"] == "user_stop"
         assert t.info.client_request_id == "t1#0"
@@ -265,6 +267,8 @@ class TestCostAndErrors:
     ) -> None:
         from mlflow.tracing.constant import SpanAttributeKey as K
 
+        fixed = ModelPrice(input=0.15, cached_input=0.075, output=0.60)
+        cfg.pricing = {model: fixed for model in cfg.pricing}  # live prices move
         install_fake(monkeypatch, lambda **kw: response(10_000, 100, 8_000))
         stub_run_unit(monkeypatch)
         guard = BudgetGuard(limits=BudgetConfig(), prices=cfg.pricing)
@@ -400,3 +404,27 @@ class TestRestore:
             with guarded_tau2(guard, cfg.router.retry, ctx(cfg)):
                 raise RuntimeError("x")
         assert all(a is b for a, b in zip(before, self._bindings()))
+
+
+def test_a_reseeded_run_does_not_replace_earlier_traces(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tau2 seeds ``random`` at each run start, so MLflow's default IDs repeat."""
+    import random
+
+    install_fake(monkeypatch, lambda **kw: response())
+    stub_run_unit(monkeypatch)
+    ids = []
+    for _ in range(2):
+        random.seed(42)
+        with guarded_tau2(BudgetGuard(limits=BudgetConfig()), None, ctx(cfg)):
+            trial()
+        ids.append(last_trace().info.trace_id)
+    assert ids[0] != ids[1]
+
+
+def test_an_invalid_trial_gets_no_rule_tags() -> None:
+    """Its dialogue is incomplete: "no rule broken" would be a guess."""
+    from tests.test_baseline import sim
+
+    assert tc.policy_tags(None, sim("a", 0, "infrastructure_error")) == {}

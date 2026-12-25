@@ -31,3 +31,9 @@ PYSEC-2026-391        # litellm Proxy server; fixed in 1.83.7
 PYSEC-2026-4066       # litellm Proxy server; fixed in 1.88.6
 PYSEC-2026-4067       # litellm Proxy server; fixed in 1.84.0
 PYSEC-2026-4070       # litellm Proxy server; fixed in 1.83.9
+
+# Decision: EXC-002 (Project_Notes.md, user-approved 2026-12-24). Applies to pillow 13.0.0 ONLY.
+# VEX:      status not_affected, justification vulnerable_code_not_in_execute_path.
+# Review:   delete this line when a fixed pillow is released; tests/test_supply_chain.py fails
+#           when pillow changes version or when any installed code starts using PIL.ImageMath.
+CVE-2026-137940       # pillow PIL.ImageMath local crash; no fixed release on 2026-12-24

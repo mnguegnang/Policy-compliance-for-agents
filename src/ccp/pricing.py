@@ -5,14 +5,18 @@ is ``openai/gpt-oss-120b`` is looked up as an OpenAI model and priced at $0, and
 Cerebras cached tokens are priced at $0 although Cerebras bills them at the full
 input rate. A spend ceiling built on those numbers would trip far too late.
 
-Prices live in ``config.yaml`` (``pricing:``), with the date and source they
-were read from. Cached tokens come from ``usage.prompt_tokens_details.cached_tokens``;
+Prices are read from the hosts, never typed (``ccp.prices``). The accepted ones
+live in ``configs/prices.json`` with their source and read time; replaced ones
+stay in its history, so an old run can always be priced as of its own date. Cached tokens come from ``usage.prompt_tokens_details.cached_tokens``;
 if a provider does not report them, every input token is billed at the uncached
 rate, which errs on the side of stopping early.
 """
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Mapping
 
 from pydantic import BaseModel, Field
@@ -26,6 +30,60 @@ class ModelPrice(BaseModel):
     input: float = Field(ge=0)
     cached_input: float = Field(ge=0)
     output: float = Field(ge=0)
+
+
+class PriceQuote(ModelPrice):
+    """A price together with where and when it was read."""
+
+    source: str
+    read_at: datetime
+
+    def price(self) -> ModelPrice:
+        return ModelPrice(**self.model_dump(include=set(ModelPrice.model_fields)))
+
+    def age_days(self, now: datetime | None = None) -> float:
+        return ((now or datetime.now(timezone.utc)) - self.read_at).total_seconds() / (
+            86_400
+        )
+
+
+class PriceBook(BaseModel):
+    """Accepted prices plus every price they replaced, oldest first."""
+
+    quotes: dict[str, PriceQuote] = Field(default_factory=dict)
+    history: dict[str, list[PriceQuote]] = Field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path: Path) -> "PriceBook":
+        if not path.is_file():
+            return cls()
+        return cls.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def save(self, path: Path) -> None:
+        text = json.dumps(self.model_dump(mode="json"), indent=2, sort_keys=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(text + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+    def table(self) -> dict[str, ModelPrice]:
+        return {m: q.price() for m, q in self.quotes.items()}
+
+    def accept(self, model: str, quote: PriceQuote) -> None:
+        """Make ``quote`` current; keep the one it replaces if the price differs."""
+        old = self.quotes.get(model)
+        if old is not None and old.price() != quote.price():
+            self.history.setdefault(model, []).append(old)
+        self.quotes[model] = quote
+
+    def as_of(self, model: str, when: datetime) -> PriceQuote | None:
+        """The price in force at ``when`` (the earliest known one before that)."""
+        known = [*self.history.get(model, [])]
+        if model in self.quotes:
+            known.append(self.quotes[model])
+        if not known:
+            return None
+        before = [q for q in known if q.read_at <= when]
+        return before[-1] if before else known[0]
 
 
 class PricingError(KeyError):
@@ -71,4 +129,11 @@ def require_prices(table: Mapping[str, ModelPrice], models: list[str]) -> None:
     """Fail before any call if a model in the run has no price."""
     missing = sorted(m for m in models if m not in table)
     if missing:
-        raise PricingError(f"no price in config.yaml `pricing:` for {missing}")
+        raise PricingError(
+            f"no price for {missing}: run `python -m ccp.prices --refresh`"
+        )
+
+
+def tokens_cost(price: ModelPrice, prompt: float, completion: float) -> float:
+    """List-price cost of a token count, with no cache discount (conservative)."""
+    return (prompt * price.input + completion * price.output) / PER_MILLION
