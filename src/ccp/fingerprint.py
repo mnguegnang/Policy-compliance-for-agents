@@ -30,6 +30,10 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def file_digest(path: str | Path) -> str:
+    return _sha(Path(path).read_text(encoding="utf-8"))
+
+
 def _harness_state() -> dict[str, str]:
     """The tau2 code actually on disk, not only the commit it should be at."""
     from ccp.tracking import _git, tau2_commit
@@ -66,7 +70,7 @@ def build(
         "task_ids": sorted(task_ids),
         "max_steps": max_steps,
         "litellm_version": _version("litellm"),
-        "wire_format": _sha(Path(compat.__file__).read_text(encoding="utf-8")),
+        "wire_format": file_digest(compat.__file__),
         **_harness_state(),
         "versions": dict(versions),
     }

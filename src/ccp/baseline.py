@@ -26,11 +26,21 @@ import argparse
 import json
 import statistics
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
-from ccp import costs, fingerprint, preflight, stats, violations
+from ccp import (
+    blocked,
+    costs,
+    fingerprint,
+    manual,
+    outcomes,
+    preflight,
+    stats,
+    violations,
+)
 from ccp.backoff import ACCOUNT_NOTE
 from ccp.budget import BudgetGuard
 from ccp.config import REPO_ROOT, BudgetConfig, ComponentUsage, Config, Secrets
@@ -90,6 +100,15 @@ PHASES = ("pilot", "full")
 
 FAILURES_FILE = "ccp_failed_attempts.json"
 FAILURE_DETAILS_FILE = "ccp_failure_details.json"
+#: Every failed attempt, one entry per simulation. The two files above keep only the
+#: first failure of a trial, which would hide an empty agent message after a host error.
+ATTEMPTS_FILE = "ccp_failure_attempts.json"
+#: tau2's error when the agent sends neither text nor a tool call.
+EMPTY_AGENT_MESSAGE = "AssistantMessage must have either content or tool_calls"
+#: Where tau2 parses tool arguments. A host reply that is not JSON raises the same
+#: JSONDecodeError on the same side, so only this line tells the two apart.
+ARGUMENT_PARSING = "json.loads(tool_call.function.arguments)"
+INVALID_ARGUMENTS = "invalid_arguments"
 NOT_HOST_FAILURES = frozenset({"BudgetExceededError", "KeyboardInterrupt"})
 #: Text in tau2's traceback that names the side whose call failed.
 SIDE_MARKS = {
@@ -131,10 +150,23 @@ def load_sims(path: Path) -> list[Any]:
     return list(Results.load(path).simulations)
 
 
-def remaining_trials(sims: Sequence[Any], n_tasks: int, k: int) -> int:
-    """Trials still to run to reach k valid trials per task."""
-    done = sum(1 for s in sims if is_valid(s) and (s.trial or 0) < k)
+def remaining_trials(
+    sims: Sequence[Any], n_tasks: int, k: int, settled: Sequence[str] = ()
+) -> int:
+    """Trials still to run to reach k trials per task.
+
+    ``settled`` (``task#trial``) are failures of the agent: they count as done, and a
+    repeat of one is not counted a second time.
+    """
+    done = sum(1 for s in counted(sims, settled) if is_valid(s) and (s.trial or 0) < k)
+    done += sum(1 for name in settled if outcomes.split_key(name)[1] < k)
     return max(n_tasks * k - done, 0)
+
+
+def counted(sims: Sequence[Any], settled: Sequence[str]) -> list[Any]:
+    """``sims`` without the repeats of trials the agent already failed (5.1b)."""
+    skip = set(settled)
+    return [s for s in sims if f"{s.task_id}#{s.trial or 0}" not in skip]
 
 
 def load_failures(path: Path) -> list[str]:
@@ -153,12 +185,78 @@ def load_failure_details(path: Path) -> dict[str, dict[str, str]]:
     return dict(json.loads(file.read_text(encoding="utf-8")))
 
 
+def load_attempts(path: Path) -> list[dict[str, str]]:
+    """Every failed attempt of the run at ``path``: trial, side, error.
+
+    Runs from before this file existed fall back to the first failure of each trial.
+    """
+    file = path.parent / ATTEMPTS_FILE
+    seen = (
+        list(json.loads(file.read_text(encoding="utf-8")).values())
+        if file.is_file()
+        else []
+    )
+    known = {a["trial"] for a in seen}
+    first = load_failure_details(path)
+    return seen + [{"trial": t, **d} for t, d in first.items() if t not in known]
+
+
+def _agent_was_empty(attempt: Mapping[str, str]) -> bool:
+    return attempt["side"] != "user" and EMPTY_AGENT_MESSAGE in attempt["error"]
+
+
+def _agent_sent_invalid_arguments(attempt: Mapping[str, str]) -> bool:
+    return attempt["side"] == "agent" and attempt.get("cause") == INVALID_ARGUMENTS
+
+
+def _agent_failed(attempt: Mapping[str, str]) -> bool:
+    return _agent_was_empty(attempt) or _agent_sent_invalid_arguments(attempt)
+
+
+def agent_failures(path: Path) -> list[str]:
+    """Trials (``task#trial``) the agent ended with a message tau2 cannot use.
+
+    Either it was empty, or a tool call had arguments that are not a JSON object.
+    """
+    return sorted({a["trial"] for a in load_attempts(path) if _agent_failed(a)})
+
+
+def invalid_arguments(path: Path) -> list[str]:
+    """The :func:`agent_failures` that were not an empty message.
+
+    Counted apart because the host may have damaged the arguments itself. The agent's
+    first failure decides, because tau2's repeat of that trial is ignored.
+    """
+    first: dict[str, bool] = {}
+    for a in load_attempts(path):
+        if _agent_failed(a):
+            first.setdefault(a["trial"], _agent_sent_invalid_arguments(a))
+    return sorted(trial for trial, invalid in first.items() if invalid)
+
+
+def repeated(path: Path) -> dict[str, int]:
+    """Failed attempts that are run again, per side; reported for every arm (5.1b)."""
+    return dict(Counter(a["side"] for a in load_attempts(path) if not _agent_failed(a)))
+
+
 def host_failed(sim: Any) -> bool:
     """Whether an invalid trial says something about the host or the models."""
     info = getattr(sim, "info", None) or {}
     return info.get("error_type") not in NOT_HOST_FAILURES and (
         ACCOUNT_NOTE not in str(info.get("error_traceback", ""))
     )
+
+
+def _failure_cause(info: Mapping[str, Any]) -> str:
+    """``invalid_arguments`` if tau2 could not read a tool call's arguments, else ""."""
+    kind, error = info.get("error_type"), str(info.get("error", ""))
+    unreadable = kind == "JSONDecodeError" and ARGUMENT_PARSING in str(
+        info.get("error_traceback", "")
+    )
+    not_an_object = kind == "ValidationError" and (
+        "for ToolCall\narguments\n" in error  # valid JSON, such as a list
+    )
+    return INVALID_ARGUMENTS if unreadable or not_an_object else ""
 
 
 def failure_detail(sim: Any) -> dict[str, str]:
@@ -170,6 +268,7 @@ def failure_detail(sim: Any) -> dict[str, str]:
         "side": sides[0] if len(sides) == 1 else "unknown",
         "error_type": str(info.get("error_type", "unknown")),
         "error": redact(str(info.get("error", "")))[:300],
+        "cause": _failure_cause(info),  # tau2 deletes the traceback on resume
     }
 
 
@@ -182,11 +281,9 @@ def record_failures(path: Path, sims: Sequence[Any]) -> list[str]:
     nothing about it: none of them counts. What failed is saved next to the list.
     """
     known = load_failures(path)
-    new = {
-        f"{s.task_id}#{s.trial or 0}": failure_detail(s)
-        for s in sims
-        if not is_valid(s) and host_failed(s)
-    }
+    broken = [s for s in sims if not is_valid(s) and host_failed(s)]
+    new = {f"{s.task_id}#{s.trial or 0}": failure_detail(s) for s in broken}
+    _record_attempts(path, broken)
     merged = sorted({*known, *new})
     if merged != known:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,6 +294,19 @@ def record_failures(path: Path, sims: Sequence[Any]) -> list[str]:
             json.dumps(details, indent=1), encoding="utf-8"
         )
     return merged
+
+
+def _record_attempts(path: Path, broken: Sequence[Any]) -> None:
+    file = path.parent / ATTEMPTS_FILE
+    seen = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {}
+    fresh = {
+        str(s.id): {"trial": f"{s.task_id}#{s.trial or 0}", **failure_detail(s)}
+        for s in broken
+        if getattr(s, "id", None) and str(s.id) not in seen
+    }
+    if fresh:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps({**seen, **fresh}, indent=1), encoding="utf-8")
 
 
 def pilot_mean_tokens(sims: Sequence[Any], pilot_trials: int) -> float | None:
@@ -253,7 +363,14 @@ def run_fingerprint(cfg: Config, p: dict[str, Any]) -> dict[str, Any]:
         load_frozen(b.task_set)["task_ids"],
         b.task_split_name,
         b.max_steps,
-        {"rung": "L0", "prompt": "tau2 default", "guard": "none"},
+        {
+            "arm": b.arm,
+            "layers": ",".join(b.layers) or "none",
+            "manual": b.manual,
+            "policy_sha256": manual.policy_sha256(b.manual),
+            "guard": "none",
+            "blocked_call_scoring": fingerprint.file_digest(blocked.__file__),
+        },
     )
 
 
@@ -278,11 +395,17 @@ def phase_budget(cfg: Config, remaining: int, tokens_per_trial: float) -> Budget
     )
 
 
-def summarise(sims: Sequence[Any], task_ids: Sequence[str], k: int) -> dict[str, Any]:
-    """Per-stratum cost and reward, plus pass^k when every task has k trials."""
+def summarise(
+    sims: Sequence[Any], task_ids: Sequence[str], k: int, settled: Sequence[str] = ()
+) -> dict[str, Any]:
+    """Per-stratum cost and reward, plus pass^k when every task has k trials.
+
+    ``settled`` are failures of the agent: reward 0 in pass^k, whatever a repeat did.
+    """
     _, actions = load_split()
     wanted = set(task_ids)
-    valid = [s for s in sims if is_valid(s) and s.task_id in wanted]
+    own = counted(sims, settled)
+    valid = [s for s in own if is_valid(s) and s.task_id in wanted]
     by_stratum: dict[str, list[Any]] = {}
     for s in valid:
         by_stratum.setdefault(stratum(actions[s.task_id]), []).append(s)
@@ -302,6 +425,9 @@ def summarise(sims: Sequence[Any], task_ids: Sequence[str], k: int) -> dict[str,
         per_task.setdefault(s.task_id, []).append(
             float(getattr(s.reward_info, "reward", 0.0) or 0.0)
         )
+    for task_id, trial in map(outcomes.split_key, settled):
+        if task_id in wanted and trial < k:
+            per_task.setdefault(task_id, []).insert(0, 0.0)
     complete = len(per_task) == len(wanted) and all(
         len(v) >= k for v in per_task.values()
     )
@@ -315,7 +441,8 @@ def summarise(sims: Sequence[Any], task_ids: Sequence[str], k: int) -> dict[str,
     return {
         "k": k,
         "n_valid_trials": len(valid),
-        "n_invalid_trials": sum(1 for s in sims if not is_valid(s)),
+        "n_invalid_trials": sum(1 for s in own if not is_valid(s)),
+        "n_agent_failures": len(settled),
         "overall": block(valid),
         "strata": {name: block(g) for name, g in sorted(by_stratum.items())},
         f"pass^{k}": pass_k,
@@ -325,18 +452,22 @@ def summarise(sims: Sequence[Any], task_ids: Sequence[str], k: int) -> dict[str,
     }
 
 
-def analysis(cfg: Config, sims: Sequence[Any], k: int) -> dict[str, Any]:
+def analysis(
+    cfg: Config, sims: Sequence[Any], k: int, settled: Sequence[str] = ()
+) -> dict[str, Any]:
     """Bootstrap CI + IQM (when every task has k valid trials) and escalation scores."""
     _, actions = load_split()
     ids = load_frozen(cfg.baseline.task_set)["task_ids"]
     strata = {tid: stratum(actions[tid]) for tid in ids}
-    outcomes = stats.task_outcomes(sims, strata, is_valid)
-    complete = len(outcomes) == len(ids) and all(len(o.rewards) >= k for o in outcomes)
+    own = counted(sims, settled)
+    failed_tasks = [outcomes.split_key(name)[0] for name in settled]
+    scored = stats.task_outcomes(own, strata, is_valid, failed_tasks)
+    complete = len(scored) == len(ids) and all(len(o.rewards) >= k for o in scored)
     a = cfg.analysis
     boot = (a.bootstrap_resamples, a.ci_level, a.seed)
-    success = {o.task_id: o.successes / len(o.rewards) for o in outcomes}
+    success = {o.task_id: o.successes / len(o.rewards) for o in scored}
     gold = transfer_tasks()
-    escalation = escalation_scores(sims, gold, ids, is_valid)
+    escalation = escalation_scores(own, gold, ids, is_valid, failed_tasks)
     without_gold = escalation["fp"] + escalation["tn"]
 
     def mean_success(tasks: set[str]) -> dict[str, Any] | None:
@@ -357,19 +488,52 @@ def analysis(cfg: Config, sims: Sequence[Any], k: int) -> dict[str, Any]:
         "needless_transfer_rate": (
             escalation["fp"] / without_gold if without_gold else None
         ),
-        "pass_hat_k": (stats.analyse(outcomes, k, *boot) if complete else None),
+        "pass_hat_k": (stats.analyse(scored, k, *boot) if complete else None),
         "escalation": escalation,
     }
 
 
-def violation_block(cfg: Config, path: Path) -> dict[str, Any] | None:
-    """R1-R5 violation rate of the saved run, with its interval over tasks."""
+def check_saved(
+    path: Path, settled: Sequence[str]
+) -> tuple[list[Any], list[violations.TrialResult]] | None:
+    """The counted, valid trials of a saved run and their R1-R5 results."""
     if not path.exists():
         return None
     from tau2.data_model.simulation import Results
 
     saved = Results.load(path)
-    results = violations.check_run(saved.tasks, saved.simulations, is_valid)
+    sims = [s for s in counted(saved.simulations, settled) if is_valid(s)]
+    return sims, violations.check_run(saved.tasks, sims, is_valid)
+
+
+def load_outcomes(path: Path) -> list[outcomes.Outcome]:
+    """Every counted trial of a saved run, scored (empty if there is no run)."""
+    settled = agent_failures(path)
+    found = check_saved(path, settled)
+    return outcomes.score(*found, settled, invalid_arguments(path)) if found else []
+
+
+def outcome_block(
+    cfg: Config, scored: Sequence[outcomes.Outcome]
+) -> dict[str, Any] | None:
+    """The primary metric and its tables, for the report."""
+    if not scored:
+        return None
+    _, actions = load_split()
+    a = cfg.analysis
+    return outcomes.summarise(
+        scored,
+        {o.task_id: stratum(actions[o.task_id]) for o in scored},
+        transfer_tasks(),
+        (a.bootstrap_resamples, a.ci_level, a.seed),
+        DISCLOSED_S40_TASK,
+    )
+
+
+def violation_block(
+    cfg: Config, results: Sequence[violations.TrialResult]
+) -> dict[str, Any]:
+    """R1-R5 violation rate over the counted trials, with its interval over tasks."""
 
     def block(chosen: Sequence[violations.TrialResult]) -> dict[str, Any]:
         out = violations.summarise(chosen)
@@ -408,12 +572,16 @@ def tau2_pass_hat_ks(path: Path) -> dict[str, float] | None:
     return {str(k): float(v) for k, v in ks.items()}
 
 
-def plan(cfg: Config, phase: str, sims: Sequence[Any]) -> dict[str, Any]:
+def plan(
+    cfg: Config, phase: str, sims: Sequence[Any], settled: Sequence[str] = ()
+) -> dict[str, Any]:
     """What this invocation would run, from config + what is already on disk."""
     router = MultiProviderRouter(config=cfg)
     task_ids = load_frozen(cfg.baseline.task_set)["task_ids"]
     k = phase_trials(cfg, phase)
-    remaining = remaining_trials(sims, len(task_ids), k)
+    remaining = remaining_trials(sims, len(task_ids), k, settled)
+    # tau2 also repeats trials the agent already failed. They are not scored, but paid.
+    to_run = max(remaining, remaining_trials(sims, len(task_ids), k))
     per_trial = (
         pilot_mean_tokens(sims, cfg.baseline.pilot_trials) if phase == "full" else None
     ) or float(cfg.baseline.reference_tokens_per_trial)
@@ -423,11 +591,15 @@ def plan(cfg: Config, phase: str, sims: Sequence[Any]) -> dict[str, Any]:
         "n_tasks": len(task_ids),
         "trials_per_task_after_phase": k,
         "trials_remaining": remaining,
+        "trials_to_pay": to_run if remaining else 0,
         "tokens_per_trial_used_for_budget": per_trial,
-        "budget": phase_budget(cfg, remaining, per_trial).model_dump(),
+        "budget": phase_budget(cfg, to_run, per_trial).model_dump(),
         "agent_model": router.chain(cfg.baseline.agent_chain)[0],
         "user_model": router.chain(cfg.baseline.user_chain)[0],
         "save_to": cfg.baseline.save_to,
+        "arm": cfg.baseline.arm,
+        "manual": cfg.baseline.manual,
+        "max_concurrency": cfg.baseline.max_concurrency,
     }
 
 
@@ -459,16 +631,16 @@ def run_phase(
         save_to=b.save_to,
         auto_resume=True,
     )
-    with guarded_tau2(guard, cfg.router.retry, trace):
+    with manual.installed(b.manual), guarded_tau2(guard, cfg.router.retry, trace):
         run_domain(run_cfg)
 
 
 def trace_context(cfg: Config) -> TraceContext:
-    """Trace tags for the L0 campaign: rung, task set and each task's stratum."""
+    """Trace tags of this arm: rung, task set and each task's stratum."""
     _, actions = load_split()
     ids = load_frozen(cfg.baseline.task_set)["task_ids"]
     return TraceContext(
-        rung="L0",
+        rung=cfg.baseline.arm,
         save_to=cfg.baseline.save_to,
         task_set=cfg.baseline.task_set,
         strata={tid: STRATUM_SLUG[stratum(actions[tid])] for tid in ids},
@@ -505,15 +677,18 @@ def run_campaign(
     label: str = "l0",
     cap_usd: float | None = None,
     basis: str = "MEAS-001: 1 measured telecom trial",
+    kind: str | None = None,
 ) -> int:
     """Plan or run one phase of ``cfg.baseline``; returns the exit code.
 
     ``label`` names the report and the ledger. ``cap_usd`` lowers the spend ceiling.
-    ``basis`` says where ``cfg.baseline.reference_usage`` comes from.
+    ``basis`` says where ``cfg.baseline.reference_usage`` comes from. ``kind`` picks the
+    MLflow experiment; by default it follows from ``label``.
     """
-    kind = "baseline" if label == "l0" else "fitness"
+    kind = kind or ("baseline" if label == "l0" else "fitness")
     path = results_path(cfg)
     sims = load_sims(path)
+    settled = agent_failures(path)
     task_ids = load_frozen(cfg.baseline.task_set)["task_ids"]
     locked = set_locked(cfg)
     if locked:
@@ -527,7 +702,7 @@ def run_campaign(
         router.chain(cfg.baseline.user_chain)[0],
     )
     check = preflight.load_prices(cfg, models)
-    p = plan(cfg, phase, sims)
+    p = plan(cfg, phase, sims, settled)
     p["budget"]["max_spend_usd"] = preflight.spend_ceiling(
         cfg, out_dir, p["budget"]["max_spend_usd"]
     )
@@ -539,7 +714,7 @@ def run_campaign(
         cfg.pricing,
         {"agent": p["agent_model"], "user": p["user_model"]},
         measured or cfg.baseline.reference_usage,
-        p["trials_remaining"],
+        p["trials_to_pay"],
         (f"the mean of {n_measured} trial(s) of this run" if measured else basis),
     )
     print(json.dumps({"plan": p}, indent=2))
@@ -557,7 +732,7 @@ def run_campaign(
 
     pilot_review = None
     if phase == "full":
-        if remaining_trials(sims, len(task_ids), cfg.baseline.pilot_trials):
+        if remaining_trials(sims, len(task_ids), cfg.baseline.pilot_trials, settled):
             print("Pilot incomplete: run --phase pilot first.", file=sys.stderr)
             return EXIT_PILOT_INCOMPLETE
         mean = pilot_mean_tokens(sims, cfg.baseline.pilot_trials) or 0.0
@@ -605,14 +780,14 @@ def run_campaign(
     k = phase_trials(cfg, phase)
     b = cfg.baseline
     with campaign_run(cfg, kind, b.save_to, phase) as run:
-        tags = context_tags(kind, b.save_to, trajectories=path)
+        tags = context_tags(kind, b.save_to, trajectories=path, rung=b.arm)
         if pilot_review:
             tags["ccp.pilot_review"] = pilot_review
         log_run_context(run, run_params(cfg, p, "baseline"), tags)
         log_task_set(run, b.task_set)
         trace = None
         if run.active:
-            ensure_rung_model(run, "L0", rung_params(cfg, p, b.max_steps))
+            ensure_rung_model(run, b.arm, rung_params(cfg, p, b.max_steps))
             trace = trace_context(cfg)
         if p["trials_remaining"]:
             record_failures(path, sims)  # tau2 deletes failed trials when it resumes
@@ -620,22 +795,26 @@ def run_campaign(
 
         sims = load_sims(path)
         failed_first = record_failures(path, sims)
+        settled = agent_failures(path)
+        checked = check_saved(path, settled)
+        bad_arguments = invalid_arguments(path)
+        scored = outcomes.score(*checked, settled, bad_arguments) if checked else []
         report: dict[str, Any] = {
             "plan": p,
             "guard": guard.snapshot(),
-            "summary": summarise(sims, task_ids, k),
+            "summary": summarise(sims, task_ids, k, settled),
             "trajectories": str(path),
             "failed_attempts": failed_first,
             "failure_details": load_failure_details(path),
+            "agent_failures": settled,
+            "invalid_arguments": bad_arguments,
+            "repeated_attempts": repeated(path),
             "tau2_pass_hat_ks": tau2_pass_hat_ks(path),
-            "analysis": analysis(cfg, sims, k),
-            "violations": violation_block(cfg, path),
+            "analysis": analysis(cfg, sims, k, settled),
+            "outcomes": outcome_block(cfg, scored),
+            "violations": violation_block(cfg, checked[1]) if checked else None,
             "several_calls": several_calls(
-                [
-                    s
-                    for s in sims
-                    if is_valid(s) and f"{s.task_id}#{s.trial or 0}" not in failed_first
-                ]
+                [s for s in counted(sims, settled) if is_valid(s)]
             ),
             "prices": check.as_dict(),
             "settings": settings(
@@ -659,7 +838,7 @@ def run_campaign(
             extra=[FROZEN_DIR / f"{b.task_set.lower()}.json"],
             per_stratum=per_stratum_frame(report["summary"]),
         )
-        left = remaining_trials(sims, len(task_ids), k)
+        left = remaining_trials(sims, len(task_ids), k, settled)
         if guard.breach:
             code = EXIT_BUDGET_BREACH
         elif left:

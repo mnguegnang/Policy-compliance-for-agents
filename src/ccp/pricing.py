@@ -134,6 +134,13 @@ def require_prices(table: Mapping[str, ModelPrice], models: list[str]) -> None:
         )
 
 
-def tokens_cost(price: ModelPrice, prompt: float, completion: float) -> float:
-    """List-price cost of a token count, with no cache discount (conservative)."""
-    return (prompt * price.input + completion * price.output) / PER_MILLION
+def tokens_cost(
+    price: ModelPrice, prompt: float, completion: float, cached: float = 0.0
+) -> float:
+    """List-price cost of a token count. ``cached`` is the discounted part of ``prompt``;
+    left at 0, no discount is assumed (conservative)."""
+    return (
+        (prompt - cached) * price.input
+        + cached * price.cached_input
+        + completion * price.output
+    ) / PER_MILLION

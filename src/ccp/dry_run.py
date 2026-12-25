@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-from ccp import components, costs, preflight
+from ccp import blocked, components, costs, manual, preflight
 from ccp.backoff import with_account_stop, with_timeout_charge, with_transient_retry
 from ccp.budget import BudgetGuard
 from ccp.compat import with_standard_tool_calls
@@ -98,6 +98,8 @@ def plan(cfg: Config) -> dict[str, Any]:
 def task_ids(cfg: Config) -> list[str] | None:
     """The first ``num_tasks`` tasks of the dry-run set (``None``: tau2 picks)."""
     dr = cfg.dry_run
+    if dr.task_ids is not None:
+        return list(dr.task_ids)
     if dr.task_set is None:
         return None
     return list(load_frozen(dr.task_set)["task_ids"][: dr.num_tasks])
@@ -168,6 +170,8 @@ def guarded_tau2(
     If ``trace`` is given, each trial becomes one MLflow trace (``ccp.tracing``);
     the LLM span is outermost, so a refused call is still recorded.
 
+    Trials are scored without calls that were blocked before they ran (``ccp.blocked``).
+
     Every text-path tau2 LLM call (agent, user simulator, NL-assertion
     evaluator) goes through ``llm_utils.generate``, which calls this name.
     """
@@ -193,7 +197,7 @@ def guarded_tau2(
         outer = tracing.traced_completion(outer, trace, guard)
     llm_utils.completion = outer
     try:
-        with components.installed():
+        with blocked.scoring(), components.installed():
             with tracing.installed(trace) if trace is not None else nullcontext():
                 yield
     finally:
@@ -266,7 +270,10 @@ def run_live(
         llm_args_user=cfg.tau2_llm_args(p["user_model"]),
         save_to=save_to,
     )
-    with guarded_tau2(guard, cfg.router.retry, trace):
+    with (
+        manual.installed(cfg.baseline.manual),
+        guarded_tau2(guard, cfg.router.retry, trace),
+    ):
         results = run_domain(run_cfg)
     return list(results.simulations)
 
@@ -334,9 +341,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     return run_once(cfg, args.live)
 
 
-def run_once(cfg: Config, live: bool, label: str = "dry_run") -> int:
-    """One measured trial. ``label`` names the report and the ledger."""
-    kind = "dry_run" if label == "dry_run" else "fitness"
+def run_once(
+    cfg: Config,
+    live: bool,
+    label: str = "dry_run",
+    kind: str | None = None,
+    basis: str = "MEAS-001: 1 measured telecom trial",
+) -> int:
+    """One measured trial. ``label`` names the report and the ledger.
+
+    ``kind`` picks the MLflow experiment; by default it follows from ``label``. ``basis``
+    says where ``cfg.baseline.reference_usage`` comes from.
+    """
+    kind = kind or ("dry_run" if label == "dry_run" else "fitness")
+    arm = cfg.baseline.arm
     out_dir = REPO_ROOT / cfg.paths.results_dir
     p = plan(cfg)
     models = run_models(p["agent_model"], p["user_model"])
@@ -346,7 +364,7 @@ def run_once(cfg: Config, live: bool, label: str = "dry_run") -> int:
         {"agent": p["agent_model"], "user": p["user_model"]},
         cfg.baseline.reference_usage,
         cfg.dry_run.num_tasks * cfg.dry_run.num_trials,
-        "MEAS-001: 1 measured telecom trial",
+        basis,
     )
     print(json.dumps({"plan": p}, indent=2))
     preflight.show(expected, check)
@@ -379,12 +397,14 @@ def run_once(cfg: Config, live: bool, label: str = "dry_run") -> int:
     save_to = f"ccp_{label}_{cfg.dry_run.domain}_{stamp}"
     report_path = out_dir / f"{label}_{stamp}.json"
     with campaign_run(cfg, kind, save_to, "dry_run") as run:
-        log_run_context(run, run_params(cfg, p, "dry_run"), context_tags(kind, save_to))
+        log_run_context(
+            run, run_params(cfg, p, "dry_run"), context_tags(kind, save_to, rung=arm)
+        )
         trace = None
         if run.active:
-            ensure_rung_model(run, "L0", rung_params(cfg, p, cfg.dry_run.max_steps))
+            ensure_rung_model(run, arm, rung_params(cfg, p, cfg.dry_run.max_steps))
             trace = TraceContext(
-                rung="L0",
+                rung=arm,
                 save_to=save_to,
                 strata=strata_slugs(cfg.dry_run.domain),
                 prices=cfg.pricing,
@@ -393,6 +413,7 @@ def run_once(cfg: Config, live: bool, label: str = "dry_run") -> int:
             )
         simulations = run_live(cfg, guard, save_to, trace)
         report = summarise(simulations, guard, cfg)
+        report["save_to"] = save_to
         report["prices"] = check.as_dict()
         report["costs"] = {
             "estimate": expected,

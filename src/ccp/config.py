@@ -122,6 +122,8 @@ class DryRunConfig(BaseModel):
     task_set: str | None = "T-DEV"
     task_split_name: str | None = "train"
     num_tasks: int = Field(default=1, ge=1)
+    #: Named tasks instead of the first ``num_tasks`` of ``task_set``.
+    task_ids: list[str] | None = None
     num_trials: int = Field(default=1, ge=1)
     max_steps: int = Field(default=200, ge=1)
     max_retries: int = Field(default=0, ge=0)
@@ -139,6 +141,8 @@ class ComponentUsage(BaseModel):
     calls: float = Field(ge=0)
     prompt_tokens: float = Field(ge=0)
     completion_tokens: float = Field(ge=0)
+    #: The part of ``prompt_tokens`` read from the host's cache; 0 assumes no discount.
+    cached_tokens: float = Field(default=0, ge=0)
 
     @property
     def total_tokens(self) -> int:
@@ -157,6 +161,10 @@ class BaselineConfig(BaseModel):
     num_trials: int = Field(default=3, ge=1)
     pilot_trials: int = Field(default=1, ge=1)
     save_to: str = "ccp_l0_tdev_k3"
+    #: Name of this arm in reports, traces and MLflow (W14).
+    arm: str = "L0"
+    #: ``corrected`` is layer L2 (``ccp.manual``).
+    manual: Literal["original", "corrected"] = "original"
     max_concurrency: int = Field(default=1, ge=1)
     max_steps: int = Field(default=200, ge=1)
     agent_chain: str = "agent"
@@ -176,6 +184,11 @@ class BaselineConfig(BaseModel):
     budget_margin: float = Field(default=2.0, ge=1.0)
     # Full phase stops for user review if the pilot mean exceeds ratio x reference.
     pilot_review_ratio: float = Field(default=1.5, ge=1.0)
+
+    @property
+    def layers(self) -> list[str]:
+        """Compliance layers of this arm, from its settings: they cannot disagree."""
+        return ["L2"] if self.manual == "corrected" else []
 
     @property
     def reference_tokens_per_trial(self) -> int:
@@ -242,6 +255,31 @@ class CandidatesConfig(BaseModel):
     probe_max_tokens: int = Field(default=4096, ge=1)
 
 
+class T0Config(BaseModel):
+    """T0: is it the manual, or our simulated customer? (blueprint v3.2 3.2a)."""
+
+    agent: str = ""
+    #: The first is kept unless the rule replaces it.
+    customers: list[str] = Field(default_factory=list)
+    task_set: str = "T-DEV"
+    num_trials: int = Field(default=2, ge=1)
+    max_spend_usd: float = Field(default=2.5, ge=0)
+    max_concurrency: int = Field(default=1, ge=1)
+    save_prefix: str = "ccp_t0"
+    #: How often one command runs trials again that the host or the customer broke.
+    max_resumes: int = Field(default=2, ge=0)
+    budget_margin: float = Field(default=4.0, ge=1.0)
+    # Decision rule, fixed in the blueprint before any run. Do not move after results.
+    customer_effect: float = Field(default=0.10, gt=0, le=1)
+    wording_drop: float = Field(default=0.10, gt=0, le=1)
+    needless_limit: float = Field(default=0.30, ge=0, le=1)
+    readings_per_customer: int = Field(default=10, ge=1)
+    # Estimate only: measured usage per trial, and the range of trial durations.
+    agent_usage: ComponentUsage | None = None
+    customer_usage: dict[str, ComponentUsage] = Field(default_factory=dict)
+    seconds_per_trial: tuple[float, float] = (113.0, 143.0)
+
+
 class PathsConfig(BaseModel):
     results_dir: str = "results"
     traces_dir: str = "traces"
@@ -253,6 +291,9 @@ class AnalysisConfig(BaseModel):
     bootstrap_resamples: int = Field(default=10_000, ge=100)
     ci_level: float = Field(default=0.95, gt=0, lt=1)
     seed: int = 42
+    # Alarms, blueprint v3.2 2.5.2: extra tasks with the event, against the comparator.
+    alarm_breach_tasks: int = Field(default=3, ge=1)
+    alarm_missed_tasks: int = Field(default=2, ge=1)
 
 
 class TrackingConfig(BaseModel):
@@ -297,6 +338,7 @@ class Config(BaseModel):
     pricing: dict[str, ModelPrice] = Field(default_factory=dict)
     cost: CostConfig = Field(default_factory=CostConfig)
     candidates: CandidatesConfig = Field(default_factory=CandidatesConfig)
+    t0: T0Config = Field(default_factory=T0Config)
     paths: PathsConfig = Field(default_factory=PathsConfig)
     tracking: TrackingConfig = Field(default_factory=TrackingConfig)
     analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)

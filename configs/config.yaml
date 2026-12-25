@@ -165,6 +165,36 @@ candidates:
     Give only the number.
   probe_max_tokens: 4096
 
+# --- T0: is it the manual, or our simulated customer? (blueprint 3.2a) --------
+# 2 manuals x 2 customers x 34 T-DEV tasks x 2 trials = 272 trials. `python -m ccp.t0`.
+t0:
+  agent: deepinfra/openai/gpt-oss-120b            # DEC-018
+  customers:                   # the first is kept unless the rule replaces it
+    - deepinfra/openai/gpt-oss-120b
+    - deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731
+  task_set: T-DEV
+  num_trials: 2
+  max_spend_usd: 2.5           # smoke, run and failed trials together (DEC-017)
+  max_concurrency: 4           # the same in all four cells (W13, tests/test_parallel.py)
+  save_prefix: ccp_t0
+  max_resumes: 2               # repeats of trials the host or the customer broke, per command
+  budget_margin: 4.0           # room for one very long trial; the cap above still holds
+  # Decision rule, fixed in blueprint 3.2a before any run. Do not move after results.
+  customer_effect: 0.10        # at this size or more, the user reads conversations
+  wording_drop: 0.10           # the corrected manual costs this much: stop and ask
+  needless_limit: 0.30         # needless transfers above this: build placebo and guard
+  readings_per_customer: 10
+  # Estimate only. Means per trial from the M0b ledgers (MEAS-006). gpt-oss-120b as customer
+  # was measured opposite this agent. DeepSeek was never a customer: its line is an ASSUMPTION,
+  # the longer customer turns that gpt-oss-120b had opposite the DeepSeek agent.
+  agent_usage: {calls: 14.4, prompt_tokens: 115994, cached_tokens: 108120, completion_tokens: 2596}
+  customer_usage:
+    deepinfra/openai/gpt-oss-120b:
+      {calls: 9.2, prompt_tokens: 29356, cached_tokens: 23897, completion_tokens: 1213}
+    deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731:
+      {calls: 22.8, prompt_tokens: 80211, cached_tokens: 71625, completion_tokens: 3375}
+  seconds_per_trial: [113, 143]   # M0b means with the two agents
+
 # --- MLflow tracking (MLflow blueprint 4.1) ----------------------------------
 # Observer only: when the server is down, runs proceed and their report says so.
 # Server: see README "MLflow". Bind 127.0.0.1 only.
@@ -174,6 +204,7 @@ tracking:
   experiments:                       # one experiment per campaign
     dry_run: ccp-dry-runs
     fitness: ccp-model-fitness       # M0b; kept apart so the frontier never reads it
+    t0: ccp-t0                       # manual x customer, blueprint 3.2a
     baseline: ccp-telecom            # the ladder lives here; rungs are LoggedModels
     calibration: ccp-airline-calibration
     judge: ccp-judge-validation
@@ -186,6 +217,9 @@ analysis:
   bootstrap_resamples: 10000
   ci_level: 0.95
   seed: 42
+  # Alarms (blueprint 2.5.2): extra tasks with at least one event, against the comparator.
+  alarm_breach_tasks: 3
+  alarm_missed_tasks: 2
 
 # --- Paths -------------------------------------------------------------------
 paths:

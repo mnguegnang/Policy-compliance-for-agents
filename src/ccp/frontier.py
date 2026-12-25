@@ -28,15 +28,22 @@ class Column:
     metric: str | None
     tier: int
     judged: bool = False
+    #: Metric holding the trials behind the cell, if not the valid ones (§5.1b).
+    n_metric: str = "n.valid_trials"
 
 
 COLUMNS: tuple[Column, ...] = (
-    Column("pass_hat_5", "t1.pass_hat_5", 1),
+    Column("compliant_success", "t2.compliant_success", 2, n_metric="n.counted_trials"),
     Column("violation_rate_deterministic", "t2.violation_rate", 2),
+    Column("needless_transfer_rate", "t2.needless_transfer_rate", 2),
+    Column("missed_transfer_rate", "t2.missed_transfer_rate", 2),
     Column("violation_rate_judged", "t4.violation_rate", 4, judged=True),
     Column("over_block_rate", "t2.over_block_rate", 2),
     Column("usd_per_trial", None, 2),
+    Column("usd_per_compliant_success", None, 2),
     Column("tokens_per_trial", "t2.tokens_per_trial_mean", 2),
+    Column("mean_success", "t1.mean_success", 1),
+    Column("pass_hat_5", "t1.pass_hat_5", 1),
 )
 
 
@@ -65,15 +72,21 @@ def frontier_rows(runs: Sequence[RungRun]) -> list[dict[str, Any]]:
         row: dict[str, Any] = {"rung": r.rung, "save_to": r.save_to, "run_id": r.run_id}
         for col in COLUMNS:
             label = "Uncertain" if col.judged and not r.judge_validated else None
-            if col.name == "usd_per_trial":
-                if not r.child_costs or any(c is None for c in r.child_costs) or not n:
+            if col.metric is None:
+                per = n
+                if col.name == "usd_per_compliant_success":
+                    per = int(r.metrics.get("n.compliant_trials", 0))
+                if not r.child_costs or any(c is None for c in r.child_costs):
                     row[col.name] = _cell(None, col.tier, n, "cost incomplete")
+                elif not per:
+                    row[col.name] = _cell(None, col.tier, n, "no trial to divide by")
                 else:
                     total = sum(float(c) for c in r.child_costs if c is not None)
-                    row[col.name] = _cell(total / n, col.tier, n, None)
+                    row[col.name] = _cell(total / per, col.tier, n, None)
                 continue
-            value = r.metrics.get(str(col.metric))
-            row[col.name] = _cell(value, col.tier, n, label)
+            value = r.metrics.get(col.metric)
+            n_cell = int(r.metrics.get(col.n_metric, n_raw or 0)) or n
+            row[col.name] = _cell(value, col.tier, n_cell, label)
         rows.append(row)
     return rows
 

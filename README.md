@@ -4,20 +4,31 @@ A four-layer policy-compliance control plane built over
 [τ²-bench](https://github.com/sierra-research/tau2-bench) (Sierra Research, MIT), measuring
 **what each safety layer costs in helpfulness**.
 
-> Status: **M0a — integrity fixes and violation checker.** No L0 result exists yet. See the
-> Implementation Blueprint (v3) for the milestones.
+> Status: **M0c done, T0 not run yet.** M0b chose the agent, `gpt-oss-120b` on DeepInfra. No L0
+> result exists yet. See the Implementation Blueprint (v3.2) for the milestones.
 
 ## Architecture
 
 ```
 ASSURANCE   K3 meta-eval · K4 statistical CI gate · K5 red-team · Art.12 evidence pack
 LADDER      L1 perceive → L2 prevent → L3 intercept → L4 escalate
-DATA PLANE  K1 policy representation (4 arms) · K2 CRM semantic layer
-RUNTIME     K6 model routing (Groq + Cerebras via LiteLLM) · OTel tracing
+DATA PLANE  K1 policy representation (2 arms) · K2 CRM semantic layer
+RUNTIME     K6 model routing (DeepInfra via LiteLLM) · OTel tracing
 ```
 
+| Layer | What it does |
+|---|---|
+| L1 | Gives the agent the policy: in full with prompt cache, or by headings |
+| L2 | Corrected support manual that says which tools belong to the customer |
+| L3 | Guard on the call that transfers to a human, measured against a placebo. Built only if test T0 leaves more than 30% needless transfers |
+| L4 | Hands the case to a human and waits for the answer |
+
 Headline artefact: a Pareto frontier ablating L0→L4 on
-`task success × violation rate × over-block rate × $/task × tokens/task`.
+`compliant success × R1–R5 breach rate × needless and missed transfers × $/task × tokens/task`.
+
+**Compliant success** is the share of trials that solve the task and break none of the policy rules
+R1 to R5. A **needless** transfer hands a solvable task to a human. A **missed** transfer keeps a
+task that a human had to take.
 
 ## Layout
 
@@ -69,6 +80,7 @@ Run these with the project environment active (`source .venv/bin/activate`).
 | `python -m ccp.dry_run` | Plan and cost of one T-DEV trial. Add `--live` to run it (paid) |
 | `python -m ccp.baseline --phase pilot` | Plan and cost of L0 on T-DEV, 1 trial per task. `--phase full` continues to k=3. Add `--live` to run (paid) |
 | `python -m ccp.fitness probe`, `trial`, `compare`, `decide` | M0b, in this order: effort check at 3 levels, 1 trial per agent (`compare --default-only` runs the default agent alone, `compare --only deepseek` the named one), 3 agents x 40 trials, the fixed decision rule. Add `--live` to run the first three (paid, 5 USD cap) |
+| `python -m ccp.t0 plan`, `smoke`, `run`, `decide` | T0, in this order: 2 manuals x 2 simulated customers. `smoke` checks that the customer works, `run` makes 272 trials, `decide` applies the fixed rule. Add `--live` to `smoke` and `run` (paid, 2.50 USD cap for all of T0) |
 | `python -m ccp.violations --run <save_to>` | Scores a saved run with the policy rules R1-R5. Free, repeatable |
 
 A run directory made with other settings is refused, and `test` tasks stay locked until the
@@ -101,6 +113,7 @@ uv run mlflow server --host 127.0.0.1 --port 5000 \
 - UI: http://127.0.0.1:5000. Experiments: `ccp-dry-runs`, `ccp-telecom` (the ladder; rungs are
   LoggedModels named `ccp-L0`, ...).
 - M0b is in `ccp-model-fitness`: `probe`, each trial, each candidate and `decide` are separate runs.
+- T0 is in `ccp-t0`: one run per cell and pass, and one for `decide`.
 - Find trials that broke a rule: trace filter ``tags.`ccp.violated` = 'true'``. `ccp.rules_broken` names the rules.
 - Configuration: `tracking:` in `configs/config.yaml`. `--no-tracking` disables it for one run.
 

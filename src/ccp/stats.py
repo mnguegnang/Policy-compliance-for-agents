@@ -47,14 +47,23 @@ def pass_hat_k(n: int, c: int, k: int) -> float:
 
 
 def task_outcomes(
-    sims: Sequence[Any], strata: Mapping[str, str], is_valid: Callable[[Any], bool]
+    sims: Sequence[Any],
+    strata: Mapping[str, str],
+    is_valid: Callable[[Any], bool],
+    failed: Sequence[str] = (),
 ) -> list[TaskOutcome]:
-    """Group valid trials by task (only tasks in ``strata``), ordered by trial."""
+    """Group valid trials by task (only tasks in ``strata``), ordered by trial.
+
+    ``failed`` names tasks, once per trial that scores 0 without a conversation.
+    """
     by_task: dict[str, list[tuple[int, float]]] = {}
     for s in sims:
         if s.task_id in strata and is_valid(s):
             reward = float(getattr(s.reward_info, "reward", 0.0) or 0.0)
             by_task.setdefault(s.task_id, []).append((int(s.trial or 0), reward))
+    for task_id in failed:
+        if task_id in strata:
+            by_task.setdefault(task_id, []).append((-1, 0.0))
     return [
         TaskOutcome(tid, strata[tid], tuple(r for _, r in sorted(v)))
         for tid, v in sorted(by_task.items())

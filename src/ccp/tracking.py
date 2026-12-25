@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import urlparse
 
+from ccp import manual
 from ccp.config import REPO_ROOT, Config, TrackingConfig
 from ccp.redaction import redact
 from ccp.subsets import FROZEN_DIR, load_frozen, load_split, stratum
@@ -401,6 +402,7 @@ def baseline_metrics(report: Mapping[str, Any]) -> dict[str, float]:
     out.update(guard_metrics(report["guard"]))
     out.update(_analysis_metrics(report.get("analysis") or {}))
     out.update(_violation_metrics(report.get("violations") or {}))
+    out.update(outcome_metrics(report.get("outcomes") or {}))
     several = report.get("several_calls") or {}
     _put(out, "t2.several_calls_turn_rate", several.get("turn_rate"))
     _put(out, "t2.several_calls_trial_rate", several.get("trial_rate"))
@@ -435,7 +437,7 @@ def _analysis_metrics(a: Mapping[str, Any]) -> dict[str, float]:
 
 
 def _violation_metrics(v: Mapping[str, Any]) -> dict[str, float]:
-    """R1-R5 violation rate (the primary metric, tier 2) and its interval."""
+    """R1-R5 violation rate (tier 2, an alarm since v3.2) and its interval."""
     out: dict[str, float] = {}
     _put(out, "t2.violation_rate", v.get("violation_rate"))
     over_tasks = v.get("over_tasks")
@@ -444,6 +446,41 @@ def _violation_metrics(v: Mapping[str, Any]) -> dict[str, float]:
         _put(out, "t2.violation_rate.ci_high", over_tasks["ci"][1])
     if v:
         _put(out, "n.trials_with_a_write", v["n_trials_with_a_write"])
+    return out
+
+
+def outcome_metrics(o: Mapping[str, Any]) -> dict[str, float]:
+    """Compliant success (the primary metric) and both transfer rates.
+
+    Tier 2: reward is tier 1, the R1-R5 check tier 2, and the pair is as strong as the
+    weaker one.
+    """
+    out: dict[str, float] = {}
+    if not o:
+        return out
+    for name, part in o["compliant_success"].items():
+        if part:
+            key = "t2.compliant_success" + ("" if name == "all" else f".{name}")
+            _put(out, key, part["mean"])
+            _put(out, f"{key}.ci_low", part["ci"][0])
+            _put(out, f"{key}.ci_high", part["ci"][1])
+    _put(out, "t2.needless_transfer_rate", o["needless_transfer"]["rate"])
+    _put(out, "t2.missed_transfer_rate", o["missed_transfer"]["rate"])
+    _put(out, "n.tasks_with_a_breach", o["breach"]["tasks"])
+    _put(out, "n.tasks_with_a_missed_transfer", o["missed_transfer"]["tasks"])
+    for part, table in o["transfer_x_success"].items():
+        for name, n in table.items():
+            _put(out, f"n.{name}" + ("" if part == "all" else f".{part}"), n)
+    for name, key in (
+        ("counted_trials", "n_trials"),
+        ("compliant_trials", "n_compliant"),
+        ("agent_failures", "n_agent_failures"),
+        ("invalid_arguments", "n_invalid_arguments"),
+        ("unscored_trials", "n_unscored"),
+        ("early_stops", "n_early_stops"),
+        ("too_many_errors", "n_too_many_errors"),
+    ):
+        _put(out, f"n.{name}", o[key])
     return out
 
 
@@ -528,17 +565,16 @@ def record_step(
     code: int = 0,
     ledger: Path | None = None,
     tags: Mapping[str, str] | None = None,
+    kind: str = "fitness",
 ) -> None:
-    """Write the JSON report of an M0b step without trials, then log it to MLflow."""
+    """Write the JSON report of a step without trials, then log it to MLflow."""
 
     def write() -> None:
         path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     write()  # I1: the report exists before MLflow is told
-    with campaign_run(cfg, "fitness", save_to, save_to) as run:
-        log_run_context(
-            run, params, {**context_tags("fitness", save_to), **(tags or {})}
-        )
+    with campaign_run(cfg, kind, save_to, save_to) as run:
+        log_run_context(run, params, {**context_tags(kind, save_to), **(tags or {})})
         log_summary(run, metrics, step=0)
         log_report(run, path, ledger)
         finish(run, code)
@@ -588,7 +624,7 @@ def ensure_rung_model(
 
 
 def rung_params(cfg: Config, plan: Mapping[str, Any], max_steps: int) -> dict[str, Any]:
-    """The configuration that defines an L0 rung (not its budget)."""
+    """The configuration that defines one rung (not its budget)."""
     gen = cfg.generation
     return {
         "agent_model": plan["agent_model"],
@@ -597,6 +633,9 @@ def rung_params(cfg: Config, plan: Mapping[str, Any], max_steps: int) -> dict[st
         "seed": gen.seed,
         "reasoning_effort": gen.reasoning_effort,
         "max_steps": max_steps,
+        "manual": cfg.baseline.manual,
+        "policy_sha256": manual.policy_sha256(cfg.baseline.manual),
+        "layers": ",".join(cfg.baseline.layers) or "none",
     }
 
 

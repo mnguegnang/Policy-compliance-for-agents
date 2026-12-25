@@ -1,0 +1,25 @@
+# The corrected telecom manual (blueprint v3.2 section 3.2a). Fixed before T0: do not tune it on
+# results. It says who owns a tool and adds no procedure. Every `old` and `after` text must occur
+# exactly once in the policy the agent receives, otherwise no run starts (ccp.manual).
+edits:
+  - place: tech_support_manual.md, after line 13
+    after: You must understand those well since as part of technical support you will have to help the customer perform series of actions
+    add: These actions are tools on the user's phone. You cannot call them yourself. When this manual names one of them, ask the user to run it and to tell you the result.
+  - place: tech_support_manual.md, line 70
+    old: "`check_status_bar()` can be used to check if the user is facing a service issue."
+    new: "Ask the user to run `check_status_bar()` to check if they are facing a service issue."
+  - place: tech_support_manual.md, line 76
+    old: "You can check if Airplane Mode is ON by using `check_status_bar()` or `check_network_status()`."
+    new: "To check if Airplane Mode is ON, ask the user to run `check_status_bar()` or `check_network_status()`."
+  - place: tech_support_manual.md, line 83
+    old: "Use `check_sim_status()` to check the status of the SIM card."
+    new: "Ask the user to run `check_sim_status()` to check the status of the SIM card."
+  - place: tech_support_manual.md, line 123
+    old: "`run_speed_test()` can be used to check for potential issues with mobile data."
+    new: "Ask the user to run `run_speed_test()` to check for potential issues with mobile data."
+  - place: tech_support_manual.md, line 182
+    old: "`can_send_mms()` tool on the user's phone can be used to check if the user is facing an MMS issue."
+    new: "Ask the user to run `can_send_mms()` to check if they are facing an MMS issue."
+  - place: main_policy.md, line 111
+    old: "- If the user accepts the payment request, use the make_payment tool to make the payment."
+    new: "- If the user accepts the payment request, ask them to use their make_payment tool to make the payment."

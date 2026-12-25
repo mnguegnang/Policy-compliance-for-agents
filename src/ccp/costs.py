@@ -43,7 +43,7 @@ def estimate(
 ) -> dict[str, Any]:
     """Expected cost of ``trials`` trials, per component and in total.
 
-    No cache discount is assumed. The total is ``None`` if any price is missing:
+    A cache discount is applied only to ``cached_tokens`` in ``usage``. The total is ``None`` if any price is missing:
     a partial sum would read as a cheap run.
     """
     parts: dict[str, Any] = {}
@@ -57,7 +57,11 @@ def estimate(
             "calls": use.calls * trials,
             "prompt_tokens": prompt,
             "completion_tokens": out,
-            "cost_usd": tokens_cost(price, prompt, out) if price else None,
+            "cost_usd": (
+                tokens_cost(price, prompt, out, use.cached_tokens * trials)
+                if price
+                else None
+            ),
         }
     costs = [p["cost_usd"] for p in parts.values()]
     return {

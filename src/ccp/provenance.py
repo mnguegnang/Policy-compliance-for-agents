@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from ccp import manual
 from ccp.config import Config
 from ccp.router import provider_of
 
@@ -66,6 +67,10 @@ def settings(
         "temperature": cfg.generation.temperature,
         "seed": cfg.generation.seed,
         "reasoning_effort": cfg.generation.reasoning_effort,
+        "arm": cfg.baseline.arm,
+        "layers": cfg.baseline.layers,
+        "manual": cfg.baseline.manual,
+        "policy_sha256": manual.policy_sha256(cfg.baseline.manual),
         "models": {"agent": agent_model, "user": user_model},
         "hosts": {"agent": provider_of(agent_model), "user": provider_of(user_model)},
         "litellm_version": tags["ccp.litellm_version"],

@@ -283,7 +283,9 @@ class TestNoSecondChance:
         assert bl.load_failures(bl.results_path(arm_cfg)) == [f"{IDS[0]}#0"]
         (path,) = (tmp_path / "results").glob("l0_pilot_*Z.json")
         several = json.loads(path.read_text())["several_calls"]
-        assert several["turns_with_a_call"] == 0  # a second attempt is not scored
+        # Changed with blueprint v3.2 5.1b (W11): after a host failure the repeat is scored.
+        # M0b itself still scores first attempts only: ``fitness.measure``, tested above.
+        assert several["turns_with_a_call"] == 1
 
 
 class TestProbe:
