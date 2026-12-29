@@ -194,9 +194,10 @@ class TestMain:
             bl,
             "Secrets",
             lambda: SimpleNamespace(
-                available_providers=lambda: {"groq", "cerebras"},
+                available_providers=lambda: {"deepinfra"},
                 groq_api_key=None,
                 cerebras_api_key=None,
+                deepinfra_api_key=None,
             ),
         )
         return calls
@@ -268,8 +269,10 @@ class TestRunPhase:
         """
         from tau2.data_model.simulation import TextRunConfig
 
-        model = "groq/openai/gpt-oss-120b"
+        model = "deepinfra/openai/gpt-oss-120b"
         args = {
+            # LiteLLM would drop these for DeepInfra without a word (blueprint 1.5).
+            "allowed_openai_params": ["reasoning_effort", "seed", "max_retries"],
             "temperature": 0.0,
             "reasoning_effort": "medium",
             "num_retries": 0,
@@ -299,13 +302,16 @@ class TestRunPhase:
         self, monkeypatch: pytest.MonkeyPatch, cfg: Config
     ) -> None:
         """Different values everywhere, so no field can be hard-coded."""
-        cfg.router.chains["agent"] = ["deepinfra/openai/gpt-oss-120b"]
+        cfg.router.chains["agent"] = ["deepinfra/other"]
+        cfg.router.chains["user_simulator"] = ["groq/openai/gpt-oss-120b"]
         cfg.generation.temperature, cfg.generation.seed = 0.5, 7
         cfg.router.request_timeout_s = 9.0
         cfg.baseline.max_steps, cfg.baseline.max_concurrency = 33, 2
         cfg.baseline.task_set = "T-SCREEN"
         sent, _ = self._run(monkeypatch, cfg, "full")
         assert (sent.max_steps, sent.max_concurrency, sent.seed) == (33, 2, 7)
+        assert sent.llm_agent == "deepinfra/other"
+        assert sent.llm_user == "groq/openai/gpt-oss-120b"
         assert sent.task_ids == load_frozen("T-SCREEN")["task_ids"]
         assert sent.llm_args_agent["allowed_openai_params"] == [
             "reasoning_effort",
@@ -331,9 +337,10 @@ class TestSafetyStops:
             bl, "run_phase", lambda c, ph, guard, p, tr: ran.update(guard=guard, p=p)
         )
         keys = SimpleNamespace(
-            available_providers=lambda: {"groq"},
+            available_providers=lambda: {"deepinfra"},
             groq_api_key=None,
             cerebras_api_key=None,
+            deepinfra_api_key=None,
         )
         monkeypatch.setattr(bl, "Secrets", lambda: keys)
         return ran
@@ -350,14 +357,14 @@ class TestSafetyStops:
     def test_spend_ceiling_never_passes_what_is_left_of_the_project(
         self, live: dict[str, Any], cfg: Config, tmp_path: Path
     ) -> None:
-        cfg.cost.project_max_usd = 2.0  # the phase alone would ask for about 3.02
+        cfg.cost.project_max_usd = 0.25  # the phase alone would ask for about 0.36
         bl.main(["--phase", "pilot", "--live"])
-        assert live["guard"].limits.max_spend_usd == pytest.approx(2.0)
+        assert live["guard"].limits.max_spend_usd == pytest.approx(0.25)
 
     def test_expected_cost_above_the_project_budget_is_refused(
         self, live: dict[str, Any], cfg: Config
     ) -> None:
-        cfg.cost.project_max_usd = 1.0  # expected: about 1.51
+        cfg.cost.project_max_usd = 0.10  # expected: about 0.18
         code = bl.main(["--phase", "pilot", "--live"])
         assert code == preflight.EXIT_PROJECT_BUDGET and not live
 
@@ -425,7 +432,7 @@ class TestSafetyStops:
         report = json.loads(path.read_text())
         s = report["settings"]
         assert (s["temperature"], s["seed"], s["reasoning_effort"]) == (0, 42, "medium")
-        assert s["hosts"] == {"agent": "groq", "user": "groq"}
+        assert s["hosts"] == {"agent": "deepinfra", "user": "deepinfra"}
         assert s["litellm_version"] == "1.82.6"
         assert len(s["tau2_commit"]) == len(s["git_sha"]) == 40
         assert s["git_dirty"] in ("true", "false")

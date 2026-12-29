@@ -280,6 +280,27 @@ class T0Config(BaseModel):
     seconds_per_trial: tuple[float, float] = (113.0, 143.0)
 
 
+class L0DevConfig(BaseModel):
+    """L0-dev: T0's cell with the original manual, one trial more (blueprint 3.3)."""
+
+    num_trials: int = Field(default=3, ge=1)
+    max_spend_usd: float = Field(default=0.60, ge=0)
+    # Fixed in the blueprint. Do not move after results.
+    max_tokens_per_trial: int = Field(default=218_000, ge=1)
+    start_check_max: float = Field(default=0.80, le=1)
+
+
+class LabelsConfig(BaseModel):
+    """Conversations the user labels at M1a (blueprint 3.5.2, step 1)."""
+
+    failed: int = Field(default=20, ge=1)
+    solved: int = Field(default=10, ge=0)
+    corrected: int = Field(default=10, ge=0)
+    #: Copies of the first conversations, to see whether the user's standards moved.
+    repeats: int = Field(default=5, ge=0)
+    seed: int = 42
+
+
 class PathsConfig(BaseModel):
     results_dir: str = "results"
     traces_dir: str = "traces"
@@ -339,6 +360,8 @@ class Config(BaseModel):
     cost: CostConfig = Field(default_factory=CostConfig)
     candidates: CandidatesConfig = Field(default_factory=CandidatesConfig)
     t0: T0Config = Field(default_factory=T0Config)
+    l0_dev: L0DevConfig = Field(default_factory=L0DevConfig)
+    labels: LabelsConfig = Field(default_factory=LabelsConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
     tracking: TrackingConfig = Field(default_factory=TrackingConfig)
     analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)

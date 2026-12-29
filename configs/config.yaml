@@ -22,25 +22,24 @@ router:
   # Ordered fallback chains. Exhausting a chain raises loudly -- never a
   # silent degradation, which would confound the ablation.
   chains:
-    # Blueprint 1.5: agent primary on Groq, Cerebras as fallback (DEC-011, option B).
-    # The old Cerebras-first order existed only because of free-tier TPM.
+    # Blueprint 1.5: DeepInfra first (DEC-018), Cerebras as fallback for unscored calls.
     reasoning:
-      - groq/openai/gpt-oss-120b
+      - deepinfra/openai/gpt-oss-120b
       - cerebras/gpt-oss-120b
     # Scored runs (dry run, baseline, ablation): ONE deployment, no fallback. A
     # provider switch mid-trial would change what the ablation measures.
     agent:
-      - groq/openai/gpt-oss-120b
-    # Short, structured, high-volume guard checks -> Groq (request-rich, cacheable).
-    # Fallback is cross-provider (blueprint 1.5, revised at M0): llama-guard-4-12b
-    # was dropped (8K context < ~5K policy + dialogue; licence "other").
+      - deepinfra/openai/gpt-oss-120b            # DEC-018
+    # Verifier of the guards (blueprint 1.5): the same model as the agent. The fallback is
+    # for unscored calls only; scored runs use none. No guard exists yet.
     guard:
-      - groq/openai/gpt-oss-safeguard-20b
+      - deepinfra/openai/gpt-oss-120b
       - cerebras/gpt-oss-120b
     # Frozen across ALL arms or the ablation is confounded (blueprint 1.5, 2.5).
     user_simulator:
-      - groq/openai/gpt-oss-120b
-    # Different family from the agent, to avoid self-preference bias.
+      - deepinfra/openai/gpt-oss-120b            # kept by T0 (DEC-021)
+    # Different family from the agent, to avoid self-preference bias. OPEN (blueprint 1.5):
+    # this model is no longer offered; choose another before 5.3.
     judge:
       - cerebras/qwen-3-32b
 
@@ -95,7 +94,8 @@ budget:
   reserve_output_tokens: 4096
 
 # --- L0 runs (blueprint 3.3, 3.4) --------------------------------------------
-# Now: L0-dev on T-DEV. Phase "pilot" = 1 trial per task (34); "full" resumes to k=3.
+# `python -m ccp.baseline`. L0-dev does NOT use this: it continues T0's cell (`l0_dev`).
+# Phase "pilot" = 1 trial per task; "full" resumes to num_trials.
 # After the spec-freeze tag, S-40 needs its own config: task_set S-40, split test, k=5,
 # another save_to. The runner refuses `test` tasks before that tag exists.
 baseline:
@@ -129,20 +129,17 @@ cost:
     cerebras: {kind: cerebras, url: "https://api.cerebras.ai/public/v1/models"}
     # Groq publishes prices only behind a key; OpenRouter lists them per host.
     groq: {kind: openrouter, url: "https://openrouter.ai/api/v1/models/{model}/endpoints"}
-  # Planned steps, blueprint 2.5.3 (`python -m ccp.costs --forecast`).
+  # Steps still to pay, blueprint 2.5.3 (`python -m ccp.costs --forecast`). Verifier calls,
+  # the judge and optional arms are not included.
   forecast:
-    - name: M0b model comparison (3 agents)
-      trials: 120
-      agents:
-        - deepinfra/openai/gpt-oss-120b
-        - deepinfra/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B
-        - deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731
-    - {name: "L0-dev on T-DEV, k=3", trials: 102}
+    - {name: "L0-dev: T0's cell from k=2 to k=3", trials: 34}
     - {name: "M1b airline, 2 arms x 50 x 8", trials: 800}
-    - {name: "M2 L1 screen, 4 arms x 40 x 3", trials: 480}
-    - {name: "M2 guard screen, 2 guards x 40 x 3", trials: 240}
-    - {name: "Ladder on S-40, 5 rungs x 40 x 5", trials: 1000}
-    - {name: "Shadow arm on S-40", trials: 200}
+    - {name: "M2 screen, 4 arms x 40 x 3", trials: 480}
+    - {name: "S-40, 5 arms x 40 x 5", trials: 1000}
+    - name: S-40, DeepSeek reference row
+      trials: 200
+      agents: [deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731]
+    - {name: "Block-every-write control, 25 x 1", trials: 25}
 
 # --- M0b candidates (blueprint 1.5). None is selected; scored runs use `chains`. ---
 candidates:
@@ -194,6 +191,23 @@ t0:
     deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731:
       {calls: 22.8, prompt_tokens: 80211, cached_tokens: 71625, completion_tokens: 3375}
   seconds_per_trial: [113, 143]   # M0b means with the two agents
+
+# --- L0-dev (blueprint 3.3): T0's cell with the original manual, `python -m ccp.l0_dev` ---
+# Models, manual, parallelism and token reference come from the `t0` block above.
+l0_dev:
+  num_trials: 3                # T0 made 2 of them
+  max_spend_usd: 0.60          # this step only; about 0.15 expected
+  # Fixed in blueprint 3.3 and 2.5.2. Do not move after results.
+  max_tokens_per_trial: 218000   # 1.5 x the M0b mean of 145K: above it, stop and ask
+  start_check_max: 0.80        # compliant success above it: change the target first
+
+# --- M1a reading sheet (blueprint 3.5.2), `python -m ccp.labels` ---------------
+labels:
+  failed: 20                   # L0-dev trials with reward 0
+  solved: 10                   # L0-dev trials with reward 1
+  corrected: 10                # T0 trials with the corrected manual, any reward
+  repeats: 5                   # the first conversations again, at the end
+  seed: 42
 
 # --- MLflow tracking (MLflow blueprint 4.1) ----------------------------------
 # Observer only: when the server is down, runs proceed and their report says so.

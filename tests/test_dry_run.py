@@ -134,9 +134,10 @@ class TestMain:
             dr,
             "Secrets",
             lambda: SimpleNamespace(
-                available_providers=lambda: {"groq", "cerebras"},
+                available_providers=lambda: {"deepinfra"},
                 groq_api_key=None,
                 cerebras_api_key=None,
+                deepinfra_api_key=None,
             ),
         )
 
@@ -256,9 +257,10 @@ class TestValidity:
             dr,
             "Secrets",
             lambda: SimpleNamespace(
-                available_providers=lambda: {"groq", "cerebras"},
+                available_providers=lambda: {"deepinfra"},
                 groq_api_key=None,
                 cerebras_api_key=None,
+                deepinfra_api_key=None,
             ),
         )
         monkeypatch.setattr(
@@ -379,9 +381,10 @@ def test_unpriced_model_refused_before_any_call(
         dr,
         "Secrets",
         lambda: SimpleNamespace(
-            available_providers=lambda: {"groq", "cerebras"},
+            available_providers=lambda: {"deepinfra"},
             groq_api_key=None,
             cerebras_api_key=None,
+            deepinfra_api_key=None,
         ),
     )
     assert dr.main(["--live"]) == dr.EXIT_UNPRICED_MODEL

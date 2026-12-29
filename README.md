@@ -4,7 +4,7 @@ A four-layer policy-compliance control plane built over
 [τ²-bench](https://github.com/sierra-research/tau2-bench) (Sierra Research, MIT), measuring
 **what each safety layer costs in helpfulness**.
 
-> Status: **M0c done, T0 not run yet.** M0b chose the agent, `gpt-oss-120b` on DeepInfra. No L0
+> Status: **T0 done, M1a next.** Agent and simulated customer: `gpt-oss-120b` on DeepInfra. No L0
 > result exists yet. See the Implementation Blueprint (v3.2) for the milestones.
 
 ## Architecture
@@ -78,9 +78,11 @@ Run these with the project environment active (`source .venv/bin/activate`).
 | Command | What it does |
 |---|---|
 | `python -m ccp.dry_run` | Plan and cost of one T-DEV trial. Add `--live` to run it (paid) |
-| `python -m ccp.baseline --phase pilot` | Plan and cost of L0 on T-DEV, 1 trial per task. `--phase full` continues to k=3. Add `--live` to run (paid) |
+| `python -m ccp.baseline --phase pilot` | Plan and cost of one arm, 1 trial per task. `--phase full` continues to k=3. Add `--live` to run (paid). For L0-dev use `ccp.l0_dev` |
 | `python -m ccp.fitness probe`, `trial`, `compare`, `decide` | M0b, in this order: effort check at 3 levels, 1 trial per agent (`compare --default-only` runs the default agent alone, `compare --only deepseek` the named one), 3 agents x 40 trials, the fixed decision rule. Add `--live` to run the first three (paid, 5 USD cap) |
 | `python -m ccp.t0 plan`, `smoke`, `run`, `decide` | T0, in this order: 2 manuals x 2 simulated customers. `smoke` checks that the customer works, `run` makes 272 trials, `decide` applies the fixed rule. Add `--live` to `smoke` and `run` (paid, 2.50 USD cap for all of T0) |
+| `python -m ccp.l0_dev` | L0-dev: one more trial per task (34) in T0's cell with the original manual, then the start check. Without `--live` only plan and cost; with it paid (0.60 USD cap). Free to repeat once complete: it prints the result |
+| `python -m ccp.labels make`, `check` | M1a: writes the conversations to label into `results/m1a_labels/`, never over an existing sheet; `check` lists what is not filled in yet. Free |
 | `python -m ccp.violations --run <save_to>` | Scores a saved run with the policy rules R1-R5. Free, repeatable |
 
 A run directory made with other settings is refused, and `test` tasks stay locked until the

@@ -44,24 +44,25 @@ class TestEstimate:
         for part in ("$1.6500", "https://host", "WARNING old", "STOP", "not built yet"):
             assert part in text
 
-    def test_forecast_matches_the_blueprint_budget(self) -> None:
-        """Blueprint v3.1 §2.5.3, Groq column and M0b, at the prices of 2026-12-24."""
+    def test_forecast_of_the_steps_still_to_pay(self) -> None:
+        """Steps of blueprint v3.2 §2.5.3 at the prices of 2026-12-24.
+
+        MEAS-001 without a cache discount, so above the blueprint's own dollar column.
+        """
         cfg = Config.load()
-        groq = ModelPrice(input=0.33, cached_input=0.17, output=0.71)
         table = {
-            "groq/openai/gpt-oss-120b": groq,
             "deepinfra/openai/gpt-oss-120b": ModelPrice(
                 input=0.037, cached_input=0.0185, output=0.17
-            ),
-            "deepinfra/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B": ModelPrice(
-                input=0.075, cached_input=0.075, output=0.40
             ),
             "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731": ModelPrice(
                 input=0.06, cached_input=0.015, output=0.18
             ),
         }
         got = [round(r["usd"], 2) for r in costs.forecast(cfg, table)]
-        assert got == [0.85, 4.53, 35.52, 21.31, 10.66, 44.40, 8.88]
+        # By hand: 0.0053003 USD a trial, 0.0071554 with DeepSeek as the agent.
+        assert got == [0.18, 4.24, 2.54, 5.30, 1.43, 0.13]
+        steps = Config.load().cost.forecast
+        assert [s.trials for s in steps] == [34, 800, 480, 1000, 200, 25]
 
 
 def ledger(path: Path, *lines: dict[str, Any]) -> None:

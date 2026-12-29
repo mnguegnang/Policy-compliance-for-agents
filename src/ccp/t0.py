@@ -488,13 +488,13 @@ def write_reading(
         writer.writerows([n, ""] for n in key)
 
 
-def _transcript(sim: Any) -> str:
+def _transcript(sim: Any, result_chars: int = 400) -> str:
     who = {"assistant": "AGENT", "user": "CUSTOMER"}
     lines = []
     for m in sim.messages or []:
         name = who.get(str(m.role))
         if name is None:
-            lines.append(f"    -> {' '.join(str(m.content).split())[:400]}")
+            lines.append(f"    -> {' '.join(str(m.content).split())[:result_chars]}")
             continue
         if m.content:
             lines.append(f"**{name}:** {m.content}\n")

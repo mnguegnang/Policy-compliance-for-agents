@@ -14,11 +14,13 @@ def test_guard_chain_drops_llama_guard_and_falls_back_cross_provider() -> None:
     assert len({provider_of(m) for m in chain}) >= 2
 
 
-def test_scored_agent_chain_is_single_groq_deployment() -> None:
-    """DEC-011 (option B): scored runs use exactly one deployment, no fallback."""
+def test_scored_chains_are_one_deployment_each() -> None:
+    """DEC-018 and DEC-021: agent and customer on DeepInfra, no fallback."""
     cfg = Config.load()
-    for chain in (cfg.dry_run.agent_chain, cfg.baseline.agent_chain):
-        assert cfg.router.chains[chain] == ["groq/openai/gpt-oss-120b"]
+    for run in (cfg.dry_run, cfg.baseline):
+        for chain in (run.agent_chain, run.user_chain):
+            assert cfg.router.chains[chain] == ["deepinfra/openai/gpt-oss-120b"]
+    assert cfg.router.chains["agent"] == [cfg.t0.agent]
 
 
 def test_reasoning_effort_is_pinned_and_sent_to_tau2() -> None:

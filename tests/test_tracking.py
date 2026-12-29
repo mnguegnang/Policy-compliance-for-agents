@@ -286,9 +286,10 @@ class TestBaselineMain:
             bl,
             "Secrets",
             lambda: SimpleNamespace(
-                available_providers=lambda: {"groq", "cerebras"},
+                available_providers=lambda: {"deepinfra"},
                 groq_api_key=None,
                 cerebras_api_key=None,
+                deepinfra_api_key=None,
             ),
         )
         return seen
